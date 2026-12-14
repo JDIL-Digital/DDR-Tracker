@@ -40,10 +40,14 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import Anthropic from '@anthropic-ai/sdk'
 import { getGmailClient, getMessageFull } from './gmail-auth.js'
 import { getServerClient } from './supabase-server.js'
 import { collectAttachments, headerValue, stripReplyPrefix } from './ddr-match.js'
 import { parseDDMLU } from './extract-ddmlu.js'
+// Reuse the rig extractor's env loader + tolerant inner-quote JSON repair so a stray
+// inch-mark " inside an AI reason string can't break the derived-hours parse.
+import { loadEnvLocal, repairInnerQuotes } from './extract-ddr.js'
 import { runWithLogging } from './lib/run-logger.js'
 
 // The 11 assets (asset prefix of a contract name must be one of these).
@@ -51,6 +55,204 @@ const ASSETS = ['AHMD', 'MHSN', 'CMBY', 'ANK', 'RJY', 'KRK', 'TRP', 'AGR', 'BKR'
 
 const safeName = (n) => String(n || 'file.xlsx').replace(/[^a-zA-Z0-9._-]/g, '_')
 function truncate(s, n) { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s }
+
+// ===========================================================================
+// AI-DERIVED TOOL HOURS (STEP 1) — a SECOND, failure-isolated step.
+//
+// Classifies the 24h cycle's operation log into per-block location (brt/art) +
+// billing state (operating/standby) and rolls it up per tool (MWD/SDMM/JAR). This
+// is a MANAGEMENT CROSS-CHECK, never a billing figure. It NEVER touches the
+// deterministic cell-map parse and NEVER overwrites crew-entered hours — the result
+// lives in its own namespace, report.derived_tool_hours. Any failure here (API down,
+// bad JSON, timeout) is caught by the CALLER so the core ingest still upserts.
+// ===========================================================================
+const DERIVE_MODEL = 'claude-haiku-4-5'
+
+const TOOL_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    brt: { type: 'number' }, art: { type: 'number' },
+    operating: { type: 'number' }, standby: { type: 'number' },
+  },
+  required: ['brt', 'art', 'operating', 'standby'],
+}
+const DERIVE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    blocks: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          start: { type: 'string' }, end: { type: 'string' }, hours: { type: 'number' },
+          location: { type: 'string', enum: ['brt', 'art'] },
+          state: { type: 'string', enum: ['operating', 'standby'] },
+          reason: { type: 'string' },
+        },
+        required: ['start', 'end', 'hours', 'location', 'state', 'reason'],
+      },
+    },
+    mwd: TOOL_SCHEMA, sdmm: TOOL_SCHEMA, jar: TOOL_SCHEMA,
+    flags: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        lost_in_hole: { type: 'boolean' }, fishing: { type: 'boolean' },
+        stuck_pipe: { type: 'boolean' }, jarring: { type: 'boolean' }, note: { type: 'string' },
+      },
+      required: ['lost_in_hole', 'fishing', 'stuck_pipe', 'jarring', 'note'],
+    },
+    summary: { type: 'string' },
+  },
+  required: ['blocks', 'mwd', 'sdmm', 'jar', 'flags', 'summary'],
+}
+
+const DERIVE_SYSTEM =
+  'You are a senior directional-drilling (DD/MWD) engineer. Classify each time block of a ' +
+  '24-hour offshore DPR by: (a) tool LOCATION - brt (BHA below rotary table / in hole) vs art ' +
+  '(at surface); and (b) billing STATE - OPERATING (drilling, sliding/orienting, surveying, ' +
+  'reaming, tripping the BHA in/out of hole, circulating while drilling) vs STANDBY (running ' +
+  'casing, cementing, WOC, BOP/wellhead nipple-up, rig repair, waiting - tool on location but ' +
+  'not working). Do NOT output \'zero\'; standby-vs-zero is a contract call. Operating can only ' +
+  'occur while brt. Default: all three tools (MWD, SDMM, JAR) share the BHA location/state; ' +
+  'override a single tool only when the log names a tool-specific event (e.g. a jarring event ' +
+  '-> JAR operating). Per tool: brt = operating + in-hole standby; art = surface time; ' +
+  'brt+art ~= 24. Return ONLY the JSON object.'
+
+function buildDerivePrompt(report) {
+  const h = report.header || {}
+  const lines = (report.activity || []).map((a) => {
+    const from = a.from || '??:??'
+    const to = a.to || '??:??'
+    return `${from}-${to}  ${a.summary || ''}`.trim()
+  })
+  const ctx = [
+    `Rig: ${h.rig || '?'}  Well: ${h.well || '?'}  Report date: ${h.report_date || '?'}  DPR #${h.reportNo ?? '?'}`,
+    `Current operation: ${report.currentOperation || '(none)'}`,
+  ].join('\n')
+  return (
+    `${ctx}\n\n` +
+    `24-hour operation-summary activity log (HH:MM-HH:MM  summary; "??:??" = a boundary the ` +
+    `crew left blank, infer it from the surrounding blocks so the cycle covers ~24h):\n` +
+    lines.map((l) => `  ${l}`).join('\n') +
+    `\n\nReturn the JSON object per the schema: per-block location/state/reason, per-tool ` +
+    `(mwd/sdmm/jar) brt/art/operating/standby rollups, downhole-event flags, and a one-line summary.`
+  )
+}
+
+// Tolerant parse: direct → inner-quote repair → throw (caller isolates the failure).
+function parseDerivedJson(text) {
+  const raw = typeof text === 'string' ? text : ''
+  try {
+    return JSON.parse(raw)
+  } catch {
+    const { fixed, repaired } = repairInnerQuotes(raw)
+    if (repaired) console.warn('[ddmlu-derive] derived JSON needed inner-quote repair (model emitted an unescaped ")')
+    return JSON.parse(fixed) // may throw → caller catches
+  }
+}
+
+const r1 = (n) => Math.round((Number(n) || 0) * 10) / 10
+
+// Re-sum hours from the AI's own blocks and reconcile per-tool totals against them.
+// The block sum is the source of truth: a tool keeps its AI deviation ONLY when it is
+// internally consistent AND justified by a tool-specific downhole flag (jarring → JAR);
+// otherwise it is recomputed to the shared block totals. Keeps it self-consistent/auditable.
+function reconcileDerived(ai) {
+  const blocks = Array.isArray(ai.blocks) ? ai.blocks : []
+  const sumWhere = (pred) => r1(blocks.reduce((s, b) => s + (pred(b) ? (Number(b.hours) || 0) : 0), 0))
+  const shared = {
+    brt: sumWhere((b) => b.location === 'brt'),
+    art: sumWhere((b) => b.location === 'art'),
+    operating: sumWhere((b) => b.state === 'operating'),
+    standby: sumWhere((b) => b.state === 'standby'),
+  }
+  const blockTotal = r1(blocks.reduce((s, b) => s + (Number(b.hours) || 0), 0))
+  const flags = ai.flags || {}
+  const anyDownholeFlag = !!(flags.jarring || flags.stuck_pipe || flags.fishing || flags.lost_in_hole)
+
+  const selfConsistent = (t) =>
+    t && Math.abs((Number(t.operating) || 0) + (Number(t.standby) || 0) - blockTotal) <= 0.5 &&
+    Math.abs((Number(t.brt) || 0) + (Number(t.art) || 0) - blockTotal) <= 0.5 &&
+    (Number(t.operating) || 0) <= (Number(t.brt) || 0) + 0.01
+
+  const reconcileTool = (t, canOverride) => {
+    if (selfConsistent(t)) {
+      const matchesShared = Math.abs((Number(t.operating) || 0) - shared.operating) <= 0.5 &&
+        Math.abs((Number(t.brt) || 0) - shared.brt) <= 0.5
+      // Keep a justified, self-consistent per-tool override (e.g. JAR during jarring).
+      if (!matchesShared && canOverride && anyDownholeFlag) {
+        return { brt: r1(t.brt), art: r1(t.art), operating: r1(t.operating), standby: r1(t.standby) }
+      }
+    }
+    return { ...shared } // trust the block sum
+  }
+
+  return {
+    mwd: reconcileTool(ai.mwd, false),
+    sdmm: reconcileTool(ai.sdmm, false),
+    jar: reconcileTool(ai.jar, true),
+    blockTotal,
+    consistent: Math.abs(blockTotal - 24) <= 0.5,
+  }
+}
+
+// ONE Claude call → classify the cycle. Returns the derived_tool_hours object to nest
+// under report.data. Throws on any failure (the caller try/catches and proceeds without it).
+async function deriveToolHours(report) {
+  loadEnvLocal()
+  const apiKey = process.env.ANTHROPIC_API_KEY
+  if (!apiKey) throw new Error('ANTHROPIC_API_KEY not found in .env.local')
+  if (!report || !Array.isArray(report.activity) || report.activity.length === 0) {
+    throw new Error('no activity log to derive from')
+  }
+
+  const client = new Anthropic({ apiKey })
+  const resp = await client.messages.create({
+    model: DERIVE_MODEL,
+    max_tokens: 4000,
+    temperature: 0,
+    system: DERIVE_SYSTEM,
+    messages: [{ role: 'user', content: buildDerivePrompt(report) }],
+    output_config: { format: { type: 'json_schema', schema: DERIVE_SCHEMA } },
+  })
+  const text = resp.content.find((b) => b.type === 'text')?.text
+  if (!text) throw new Error('no text block in derive response')
+  const ai = parseDerivedJson(text)
+
+  const rec = reconcileDerived(ai)
+  if (rec.blockTotal < 1) throw new Error('derived blocks sum to ~0h — unusable')
+
+  return {
+    blocks: Array.isArray(ai.blocks) ? ai.blocks : [],
+    mwd: rec.mwd,
+    sdmm: rec.sdmm,
+    jar: rec.jar,
+    flags: ai.flags || { lost_in_hole: false, fishing: false, stuck_pipe: false, jarring: false, note: '' },
+    summary: ai.summary || '',
+    block_total: rec.blockTotal, // re-summed from blocks (should be ~24)
+    consistent: rec.consistent, // |block_total - 24| <= 0.5
+    model: DERIVE_MODEL,
+    derived_at: new Date().toISOString(),
+    source: 'ai',
+  }
+}
+
+// Attach derived hours to a parsed report, failure-isolated. Logs a warning and leaves
+// report.derived_tool_hours absent on ANY error — the core ingest must never be blocked.
+async function attachDerivedToolHours(report, label) {
+  try {
+    report.derived_tool_hours = await deriveToolHours(report)
+    const d = report.derived_tool_hours
+    console.log(`[ddmlu-derive] ${label}: ${d.blocks.length} blocks, ${d.block_total}h total${d.consistent ? '' : ' (⚠ not ~24h)'} — "${truncate(d.summary, 70)}"`)
+  } catch (e) {
+    console.warn(`[ddmlu-derive] ${label}: derivation skipped (${truncate(e.message, 90)}) — upserting WITHOUT derived_tool_hours`)
+  }
+  return report
+}
 
 // ---------------------------------------------------------------------------
 // Parsers (pure)
@@ -244,7 +446,12 @@ async function runLocalFile(args) {
   const contract = parseDDMLU(path.resolve(file))
   console.log(`Extracted: well=${contract.header.well}  rig=${contract.header.rig}  reportNo=${contract.header.reportNo}  activities=${contract.activity.length}  flags=${(contract._flags || []).length}`)
 
+  // Second, failure-isolated step: AI-derived tool hours (attached to contract.data).
+  await attachDerivedToolHours(contract, `${contractName}/${setType}/${reportDate}`)
+
   if (!doSave) {
+    console.log('\n----- derived_tool_hours (AI cross-check) -----')
+    console.log(contract.derived_tool_hours ? JSON.stringify(contract.derived_tool_hours, null, 2) : '(none — derivation unavailable)')
     console.log('\nDRY RUN — not written. Add --save to upsert into dd_reports.')
     return { emailsFound: 0, reportsSaved: 0, failedItems: [], details: { localFile: true, saved: false } }
   }
@@ -335,6 +542,8 @@ async function runGmail(args) {
       writeFileSync(tmpFile, buf)
 
       const contract = parseDDMLU(tmpFile)
+      // Second, failure-isolated step: AI-derived tool hours (never blocks the upsert).
+      await attachDerivedToolHours(contract, label)
       const fromName = parseDdmluFilename(att.filename)
       const meta = {
         contractName: c.contractName,
@@ -392,12 +601,63 @@ async function runGmail(args) {
 }
 
 // ---------------------------------------------------------------------------
+// BACKFILL: re-derive tool hours on EXISTING dd_reports from their stored activity
+// log, updating only data.derived_tool_hours (no re-parse). Idempotent. Optional
+// filters: --contract <name>, --from <ISO>, --to <ISO>. Dry-run unless --save.
+// ---------------------------------------------------------------------------
+async function runBackfillDerived(args) {
+  const val = (flag) => { const i = args.indexOf(flag); return i !== -1 ? args[i + 1] : null }
+  const contractFilter = val('--contract')
+  const fromDate = val('--from')
+  const toDate = val('--to')
+  const doSave = args.includes('--save')
+
+  console.log('DD/MLU — BACKFILL derived_tool_hours')
+  console.log(`Mode    : ${doSave ? 'SAVE (update data.derived_tool_hours)' : 'DRY RUN (derive + report only)'}`)
+  const filters = [contractFilter && `contract=${contractFilter}`, fromDate && `from=${fromDate}`, toDate && `to=${toDate}`].filter(Boolean).join('  ') || '(all rows)'
+  console.log(`Filter  : ${filters}\n`)
+
+  const supabase = getServerClient()
+  let q = supabase.from('dd_reports').select('id, contract_name, set_type, report_date, data').order('report_date', { ascending: true })
+  if (contractFilter) q = q.eq('contract_name', contractFilter)
+  if (fromDate) q = q.gte('report_date', fromDate)
+  if (toDate) q = q.lte('report_date', toDate)
+  const { data: rows, error } = await q
+  if (error) throw new Error(`load dd_reports failed: ${error.message}`)
+
+  let updated = 0
+  let skipped = 0
+  const failures = []
+  for (const row of rows || []) {
+    const label = `${row.contract_name}/${row.set_type}/${row.report_date}`
+    const report = row.data
+    if (!report || !Array.isArray(report.activity) || report.activity.length === 0) {
+      skipped++; console.log(`  = ${label} — no activity log, skipped`); continue
+    }
+    let derived
+    try { derived = await deriveToolHours(report) }
+    catch (e) { failures.push({ rig: label, reason: e.message }); console.warn(`  ! ${label} — derive failed: ${truncate(e.message, 80)}`); continue }
+    if (!doSave) { updated++; console.log(`  • ${label} — would set derived (${derived.block_total}h${derived.consistent ? '' : ' ⚠'}) "${truncate(derived.summary, 60)}"`); continue }
+    const newData = { ...report, derived_tool_hours: derived }
+    const { error: upErr } = await supabase.from('dd_reports').update({ data: newData }).eq('id', row.id)
+    if (upErr) { failures.push({ rig: label, reason: upErr.message }); console.warn(`  ! ${label} — update failed: ${truncate(upErr.message, 80)}`); continue }
+    updated++; console.log(`  ✅ ${label} — derived set (${derived.block_total}h${derived.consistent ? '' : ' ⚠'})`)
+  }
+  console.log(`\n${doSave ? 'Updated' : 'Would update'}: ${updated}  |  Skipped (no log): ${skipped}  |  Failed: ${failures.length}`)
+  console.log(doSave ? 'BACKFILL complete.' : 'DRY RUN — nothing written. Add --save to persist.')
+  return { emailsFound: rows?.length || 0, reportsSaved: doSave ? updated : 0, failedItems: failures, details: { backfill: true, updated, skipped, failed: failures.length } }
+}
+
+// ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const args = process.argv.slice(2)
   const doSave = args.includes('--save')
-  if (args.includes('--file')) {
+  if (args.includes('--backfill-derived')) {
+    // Manual maintenance op — no run_log heartbeat.
+    runBackfillDerived(args).catch((err) => { console.error('\nERROR:', err.message); process.exitCode = 1 })
+  } else if (args.includes('--file')) {
     // Local manual test — no run_log heartbeat (that's for scheduled Gmail runs).
     runLocalFile(args).catch((err) => { console.error('\nERROR:', err.message); process.exitCode = 1 })
   } else {
