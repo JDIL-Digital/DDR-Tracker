@@ -338,7 +338,7 @@ function InclinationChart({ surveys, plannedMax }) {
 // TAB 1 — Overview
 // ---------------------------------------------------------------------------
 function Overview({ r }) {
-  const { depth, inclination: inc, hours, equipment: eq } = r
+  const { depth, inclination: inc, hours } = r
   const pct = depth.sectionTD > 0 && depth.md != null ? Math.round((depth.md / depth.sectionTD) * 100) : null
   return (
     <>
@@ -360,7 +360,6 @@ function Overview({ r }) {
       <div className="ddmlu-ov-grid">
         <ActivityLog rows={r.activity} />
         <div className="ddmlu-ov-right">
-          <CurrentOperation text={r.currentOperation} sdmmSet={eq.sdmmSet} mwdSet={eq.mwdSet} />
           <MudPumps mp={r.mudPumps} />
           <Personnel p={r.personnel} />
         </div>
@@ -372,6 +371,38 @@ function Overview({ r }) {
         surveys={r.surveys}
         inc={inc}
       />
+
+      <BrtArtPanel eq={r.equipment} />
+
+      <div className="ddmlu-split">
+        <FieldTable
+          title="Drill Depth & Cumulative Meterage"
+          cols={['Metric', 'Value']}
+          rows={[
+            { field: 'Depth Start (m)', value: fmtInt(depth.depthStart) },
+            { field: 'End Depth (m)', value: fmtInt(depth.depthEnd) },
+            { field: 'Meterage (m)', value: fmtInt(depth.meterage) },
+            { field: 'Cum. Meterage (m)', value: fmtInt(depth.cumMeterage), green: true },
+            { field: 'Drilling Hrs', value: fmt1(depth.drillingHrs) },
+            { field: 'Cum. Drilling Hrs', value: fmt1(depth.cumDrillingHrs) },
+          ]}
+        />
+        <FieldTable
+          title="Operating Hours & Circulating Breakdown"
+          cols={['Parameter', 'Status / Hrs']}
+          rows={[
+            { field: 'Operating (Y/N)', value: <span className="ddmlu-ypill">{txt(hours.operatingYN)}</span> },
+            { field: 'Standby (Y/N)', value: txt(hours.standbyYN) },
+            { field: 'GAMMA (Y/N)', value: txt(hours.gammaYN) },
+            { field: 'MWD BRT Hrs', value: fmt1(hours.mwdBrtHrs) },
+            { field: 'SDMM BRT Hrs', value: fmt1(hours.sdmmBrtHrs) },
+            { field: 'JAR BRT Hrs', value: fmt1(hours.jarBrtHrs) },
+            { field: 'Circulation Hrs', value: fmt1(hours.circHrs) },
+          ]}
+        />
+      </div>
+
+      <InventoryPanel inv={r.equipment.inventory} rig={r.header.rig} />
     </>
   )
 }
@@ -408,22 +439,6 @@ function ActivityLog({ rows }) {
           </table>
         </div>
       )}
-    </div>
-  )
-}
-
-function CurrentOperation({ text, sdmmSet, mwdSet }) {
-  return (
-    <div className="panel">
-      <div className="ddmlu-ph">
-        <h3>Current Operation</h3>
-        <span className="ddmlu-badge ip">In Progress (IIP)</span>
-      </div>
-      <div className="ddmlu-curop-box">{has(text) ? text : <span className="ddmlu-nr">— not reported</span>}</div>
-      <dl className="ddmlu-spec ddmlu-spec-tight">
-        <div className="ddmlu-spec-row"><dt>SDMM Set</dt><dd>{has(sdmmSet) ? sdmmSet : <span className="ddmlu-nr">—</span>}</dd></div>
-        <div className="ddmlu-spec-row"><dt>MWD Set</dt><dd>{has(mwdSet) ? mwdSet : <span className="ddmlu-nr">—</span>}</dd></div>
-      </dl>
     </div>
   )
 }
@@ -484,7 +499,6 @@ function Personnel({ p }) {
 // ---------------------------------------------------------------------------
 function EquipmentTab({ r }) {
   const { header: h, equipment: eq, hours } = r
-  const [set, setSet] = useState('1') // cosmetic #1/#2 toggle (no data effect yet)
   const totalBrt = (hours.mwdBrtHrs ?? 0) + (hours.sdmmBrtHrs ?? 0) + (hours.jarBrtHrs ?? 0)
   return (
     <>
@@ -497,80 +511,136 @@ function EquipmentTab({ r }) {
           sub={`MWD:${fmt1(hours.mwdBrtHrs ?? 0)} · SDMM:${fmt1(hours.sdmmBrtHrs ?? 0)} · JAR:${fmt1(hours.jarBrtHrs ?? 0)} (Casing & BOP Ops)`} />
       </div>
 
-      <div className="panel">
-        <div className="ddmlu-ph">
-          <div>
-            <h3>Equipment Usage Details & Set Tracking (BRT / ART)</h3>
-            <div className="psub">Automatic 24 Hours calculation from BRT (Below Rotary Table) and ART (Above Rotary Table)</div>
-          </div>
-          <div className="ddmlu-seg" role="group" aria-label="Set selector">
-            {['1', '2'].map((s) => (
-              <button key={s} className={`ddmlu-seg-btn ${set === s ? 'on' : ''}`} onClick={() => setSet(s)}>#{s}</button>
+      <BrtArtPanel eq={eq} />
+      <InventoryPanel inv={eq.inventory} rig={h.rig} />
+    </>
+  )
+}
+
+// Reusable BRT/ART tracking panel (used on both the Overview and Equipment tabs).
+function BrtArtPanel({ eq }) {
+  return (
+    <div className="panel">
+      <h3>Equipment Usage Details &amp; Set Tracking (BRT / ART)</h3>
+      <div className="psub">Automatic 24 Hours calculation from BRT (Below Rotary Table) and ART (Above Rotary Table)</div>
+      <div className="ddmlu-scroll">
+        <table className="ddmlu-table">
+          <thead>
+            <tr>
+              <th>Equipment</th>
+              <th>BRT</th>
+              <th>ART</th>
+              <th>Date</th>
+              <th className="num">24 Hours</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(eq.brtArt || []).map((row, i) => (
+              <tr key={i}>
+                <td><b>{txt(row.tool)}</b></td>
+                <td className="mono">{has(row.brt) ? row.brt : '--:--'}</td>
+                <td className="mono">{has(row.art) ? row.art : '--:--'}</td>
+                <td className="mono">{has(row.date) ? row.date : DASH}</td>
+                <td className={`num mono${(row.hrs24 ?? 0) > 0 ? ' ddmlu-val-green' : ''}`}>{fmt1(row.hrs24 ?? 0)}</td>
+              </tr>
             ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}
+
+// Reusable serial-tracked inventory panel with a three-tab toggle (used on both the
+// Overview and Equipment tabs, reading one source: equipment.inventory).
+const INV_TABS = [
+  { key: 'sdmm', label: 'SDMM & Stabilizers' },
+  { key: 'mwdjar', label: 'MWD & JAR' },
+  { key: 'subs', label: 'Subs & Crossovers' },
+]
+function InventoryPanel({ inv = {}, rig }) {
+  const [t, setT] = useState('sdmm')
+  return (
+    <div className="panel">
+      <div className="ddmlu-ph">
+        <div>
+          <h3>Equipment &amp; Tool Inventory</h3>
+          <div className="psub">Serial-tracked SDMM, MWD, JAR, and handling sub inventory on Rig {txt(rig)}</div>
+        </div>
+        <div className="ddmlu-seg" role="tablist" aria-label="Inventory category">
+          {INV_TABS.map((x) => (
+            <button key={x.key} role="tab" aria-selected={t === x.key}
+              className={`ddmlu-seg-btn ${t === x.key ? 'on' : ''}`} onClick={() => setT(x.key)}>
+              {x.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {t === 'sdmm' && (
+        <div className="ddmlu-split">
+          <div className="ddmlu-scroll">
+            <table className="ddmlu-table">
+              <thead><tr><th>SDMM Size &amp; Serial No.</th><th className="num">Qty</th></tr></thead>
+              <tbody>
+                {(inv.sdmm || []).map((row, i) => (
+                  <tr key={i}>
+                    <td className="ddmlu-cat"><b>{txt(row.size)}</b> <span className="ddmlu-dim">{txt(row.serial)}</span></td>
+                    <td className="num mono">{row.qty ?? DASH}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="ddmlu-scroll">
+            <table className="ddmlu-table">
+              <thead><tr><th>Stabilizer Size</th><th className="num">Qty</th></tr></thead>
+              <tbody>
+                {(inv.stabilizers || []).map((row, i) => (
+                  <tr key={i}>
+                    <td className="ddmlu-cat">{txt(row.size)}</td>
+                    <td className="num mono">{row.qty ?? DASH}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
+      )}
+
+      {t === 'mwdjar' && (
         <div className="ddmlu-scroll">
           <table className="ddmlu-table">
-            <thead>
-              <tr>
-                <th>Equipment</th>
-                <th>BRT</th>
-                <th>ART</th>
-                <th>Date</th>
-                <th className="num">24 Hours</th>
-              </tr>
-            </thead>
+            <thead><tr><th>Tool</th><th>Serial Numbers</th><th className="num">Qty</th></tr></thead>
             <tbody>
-              {(eq.brtArt || []).map((row, i) => (
+              {(inv.mwdJar || []).map((row, i) => (
                 <tr key={i}>
                   <td><b>{txt(row.tool)}</b></td>
-                  <td className="mono">{has(row.brt) ? row.brt : '--:--'}</td>
-                  <td className="mono">{has(row.art) ? row.art : '--:--'}</td>
-                  <td className="mono">{dateOnly(row.date) === DASH ? DASH : row.date}</td>
-                  <td className={`num mono${(row.hrs24 ?? 0) > 0 ? ' ddmlu-val-green' : ''}`}>{fmt1(row.hrs24 ?? 0)}</td>
+                  <td className="mono ddmlu-serials">{txt(row.serials)}</td>
+                  <td className="num mono">{row.qty ?? DASH}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
-      </div>
+      )}
 
-      <div className="ddmlu-split">
-        <div className="panel">
-          <h3>MWD &amp; JAR Serial Inventory (DPR #{h.reportNo ?? DASH})</h3>
-          <div className="ddmlu-scroll">
-            <table className="ddmlu-table">
-              <thead><tr><th>Tool</th><th>Serial Numbers</th><th className="num">Qty</th></tr></thead>
-              <tbody>
-                {(eq.mwdJarInventory || []).map((row, i) => (
-                  <tr key={i}>
-                    <td><b>{txt(row.tool)}</b></td>
-                    <td className="mono ddmlu-serials">{txt(row.serials)}</td>
-                    <td className="num mono">{row.qty ?? DASH}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+      {t === 'subs' && (
+        <div className="ddmlu-scroll">
+          <table className="ddmlu-table">
+            <thead><tr><th>Item</th><th className="num">Qty</th></tr></thead>
+            <tbody>
+              {(inv.subsXover || []).map((row, i) => (
+                <tr key={i}>
+                  <td className="ddmlu-cat">{txt(row.item)}</td>
+                  <td className="num mono">{row.qty ?? DASH}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
-        <div className="panel">
-          <h3>SDMM, Stabilizers &amp; Subs (DPR #{h.reportNo ?? DASH})</h3>
-          <div className="ddmlu-scroll">
-            <table className="ddmlu-table">
-              <thead><tr><th>Category &amp; Size</th><th className="num">Qty</th></tr></thead>
-              <tbody>
-                {(eq.sdmmStabSubs || []).map((row, i) => (
-                  <tr key={i}>
-                    <td className="ddmlu-cat">{txt(row.category)}</td>
-                    <td className="num mono">{row.qty ?? DASH}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </>
+      )}
+    </div>
   )
 }
 
