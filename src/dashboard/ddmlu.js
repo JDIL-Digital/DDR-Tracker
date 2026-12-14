@@ -20,9 +20,9 @@
 //   personnel    { jindalDD[], jindalMWD[], ongcReps[] }
 //   equipment    { sdmmSet, mwdSet, mwdBrt, mwdArt, sdmmBrt, sdmmArt, jarBrt, jarArt,
 //                  mwdSetsAvailableNote,
-//                  brtArt[]        { tool, brt, art, date, hrs24 },
-//                  mwdJarInventory[] { tool, serials, qty },
-//                  sdmmStabSubs[]  { category, qty } }
+//                  brtArt[]  { tool, brt, art, date, hrs24 },
+//                  inventory { sdmm[]{size,serial,qty}, stabilizers[]{size,qty},
+//                              mwdJar[]{tool,serials,qty}, subsXover[]{item,qty} } }
 //   hours        { operatingYN, standbyYN, gammaYN, mwdBrtHrs, sdmmBrtHrs, jarBrtHrs, circHrs,
 //                  cumCirculation, shutdownTime, shutdownNote,
 //                  opStandbyZero { mwd{op,standby,zero}, sdmm{...}, jar{...} },
@@ -113,22 +113,33 @@ const MOCK_REPORT = {
       { tool: 'SDMM', brt: null, art: null, date: '2026-12-09', hrs24: 0.0 },
       { tool: 'JAR', brt: null, art: null, date: '2026-12-09', hrs24: 0.0 },
     ],
-    // MWD & JAR serial inventory for the cycle.
-    mwdJarInventory: [
-      { tool: 'Pulser Driver', serials: '6420, 03097', qty: 2 },
-      { tool: 'Electronics', serials: '12D0168T, AM-1512', qty: 2 },
-      { tool: 'Gamma', serials: 'IV8H2-02, ITWR7-01', qty: 2 },
-      { tool: 'Battery Barrel', serials: '108662, 108663', qty: 2 },
-      { tool: '6 1/2" D-JAR', serials: 'CW-765100-2, CW-2161085-1', qty: 2 },
-    ],
-    // SDMM, stabilizers & subs inventory for the cycle.
-    sdmmStabSubs: [
-      { category: 'SDMM 8" (S/N 7186-2391130-2391126, 7187-2391131-2391128)', qty: 2 },
-      { category: 'SDMM 6 3/4" (S/N 7182-2391138-2391134, 7185-2391140-2391137)', qty: 2 },
-      { category: 'Stabilizers: 12"(1), 12 1/6"(1), 11 3/4"(2), 8"(1), 8 1/8"(1), 7 3/4"(2)', qty: 8 },
-      { category: 'Monels (NMDC): 8"(4) · 6 1/2"(4)', qty: 8 },
-      { category: 'UBHO(4) · Float Subs(4) · X-Over(4) · Lifting Subs(8)', qty: 20 },
-    ],
+    // Serial-tracked tool inventory, grouped for the "Equipment & Tool Inventory" panel:
+    //   sdmm / stabilizers (SDMM & Stabilizers tab), mwdJar (MWD & JAR tab),
+    //   subsXover (Subs & Crossovers tab).
+    inventory: {
+      sdmm: [
+        { size: '8"', serial: 'S/N 7186-2391130-2391126, 7187-2391131-2391128', qty: 2 },
+        { size: '6 3/4"', serial: 'S/N 7182-2391138-2391134, 7185-2391140-2391137', qty: 2 },
+      ],
+      stabilizers: [
+        { size: '12" · 12 1/6" · 11 3/4"', qty: 4 },
+        { size: '8" · 8 1/8" · 7 3/4"', qty: 4 },
+      ],
+      mwdJar: [
+        { tool: 'Pulser Driver', serials: '6420, 03097', qty: 2 },
+        { tool: 'Electronics', serials: '12D0168T, AM-1512', qty: 2 },
+        { tool: 'Gamma', serials: 'IV8H2-02, ITWR7-01', qty: 2 },
+        { tool: 'Battery Barrel', serials: '108662, 108663', qty: 2 },
+        { tool: '6 1/2" D-JAR', serials: 'CW-765100-2, CW-2161085-1', qty: 2 },
+      ],
+      subsXover: [
+        { item: 'Monels (NMDC): 8"(4) · 6 1/2"(4)', qty: 8 },
+        { item: 'UBHO Subs: 8"(2) · 6 3/4"(2)', qty: 4 },
+        { item: 'Float Subs: 8"(2) · 6 3/4"(2)', qty: 4 },
+        { item: 'X-Over: 4IF PX4½IF B · 4½IF PX4IF B · 6⅝REG PX4IF B · 6⅝REG PX4½IF B', qty: 4 },
+        { item: 'Lifting Subs: 6 5/8 R(4) · 4 1/2 IF(1) · 4 IF(3)', qty: 8 },
+      ],
+    },
   },
   hours: {
     operatingYN: 'Y',
@@ -171,12 +182,12 @@ const DDMLU_SETS = ['Main Set', 'Split Set']
 // MOCK — hardcoded for now; becomes DB-backed when the schema lands. RJY, AGR and
 // OIL INDIA have no active contracts yet.
 const DDMLU_CONTRACTS = {
-  AHMD: ['AHMD_GEMC-1', 'AHMD_VAD-1', 'AHMD_VAD-2', 'AHMD_VAD-3'],
-  MHSN: ['MHSN_GEM-1', 'MHSN_GEM-2', 'MHSN_VAD-1', 'MHSN_VAD-2'],
-  CMBY: ['CMBY_VAD-1'],
+  AHMD: ['AHMD_GEMC-1', 'AHMD_VDA-1', 'AHMD_VDA-2', 'AHMD_VDA-3'],
+  MHSN: ['MHSN_GEM-1', 'MHSN_GEM-2', 'MHSN_VDA-1', 'MHSN_VDA-2'],
+  CMBY: ['CMBY_VDA-1'],
   ANK: ['ANK_VBA-1'],
   TRP: ['TRP_GEMC-1'],
-  KRK: ['KRK_VAD-1'],
+  KRK: ['KRK_VDA-1'],
   BKR: ['BKR_GEM-1'],
   DIL: ['DILR_GEM-1'],
   RJY: [],
