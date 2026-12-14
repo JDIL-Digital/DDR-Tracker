@@ -2045,3 +2045,205 @@ body {
 .fleet-top-grid > .kpi, .fleet-top-grid > .fkpi { height: 100%; min-width: 0; margin: 0; }
 @media (max-width: 1100px) { .fleet-top-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 620px) { .fleet-top-grid { grid-template-columns: 1fr; } }
+
+/* ============================================================================
+   DD/MLU tab — Directional Drilling / Mud Logging Unit report. All classes are
+   scoped under .ddmlu-* so nothing leaks into other tabs. Theme-aware via the
+   shared --card/--border/--green/etc tokens.
+   ============================================================================ */
+.ddmlu-nr { color: var(--dim); font-style: italic; font-weight: 500; }
+.ddmlu-unit { color: var(--muted); font-weight: 500; }
+.ddmlu-dim { color: var(--dim); }
+.ddmlu-empty { font-size: 12px; color: var(--muted); padding: 10px 0; }
+.ddmlu-empty.sm { padding: 4px 0; font-size: 11.5px; }
+
+/* Dark header strip (deliberate dark accent even in light mode) */
+.ddmlu-strip {
+  background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+  padding: 13px 18px; margin-bottom: 16px;
+}
+.ddmlu-strip-main {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 9px;
+  font-family: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 12.5px; letter-spacing: 0.05em; text-transform: uppercase;
+}
+.ddmlu-strip .ds-well { font-size: 16px; font-weight: 800; color: var(--text); letter-spacing: 0.04em; }
+.ddmlu-strip .ds-item { color: var(--muted); }
+.ddmlu-strip .ds-item b { color: var(--text); font-weight: 700; margin-left: 4px; }
+.ddmlu-strip .ds-sep { color: var(--dim); }
+.ddmlu-strip .ds-badge {
+  margin-left: auto; font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em;
+  padding: 4px 11px; border-radius: 999px;
+}
+.ddmlu-strip .ds-badge.op { background: rgba(31,181,94,0.16); color: var(--green); border: 1px solid var(--green); }
+.ddmlu-strip .ds-badge.sb { background: rgba(231,165,60,0.16); color: var(--amber); border: 1px solid var(--amber); }
+.ddmlu-strip-sub {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 9px;
+  margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--border);
+  font-size: 11.5px; color: var(--muted); letter-spacing: 0.03em; text-transform: uppercase;
+}
+.ddmlu-strip-sub b { color: var(--text); font-weight: 700; }
+
+/* Tab bar */
+.ddmlu-tabs {
+  display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.ddmlu-tab {
+  appearance: none; background: transparent; border: none; cursor: pointer;
+  font: inherit; font-size: 13px; font-weight: 600; color: var(--muted);
+  padding: 9px 15px; border-radius: 8px 8px 0 0; border-bottom: 2px solid transparent;
+  margin-bottom: -1px; transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+.ddmlu-tab:hover { color: var(--text); background: var(--hover); }
+.ddmlu-tab.on { color: var(--green); border-bottom-color: var(--green); }
+.ddmlu-tab:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+
+/* KPI tiles (4-up) */
+.ddmlu-kpis {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px;
+}
+.ddmlu-kpi {
+  background: var(--card); border: 1px solid var(--border); border-radius: 11px;
+  padding: 15px 17px; border-top: 2px solid var(--k, var(--green)); min-width: 0;
+}
+.ddmlu-kpi .dk-label { font-size: 11.5px; color: var(--muted); font-weight: 600; margin-bottom: 9px; }
+.ddmlu-kpi .dk-num { font-size: 28px; font-weight: 700; line-height: 1; color: var(--text); font-family: 'JetBrains Mono', ui-monospace, monospace; }
+.ddmlu-kpi .dk-num small { font-size: 13px; color: var(--muted); font-weight: 500; }
+.ddmlu-kpi .dk-foot { font-size: 11px; color: var(--muted); margin-top: 10px; line-height: 1.4; }
+.ddmlu-kpi .dk-foot b { color: var(--text); font-weight: 700; }
+
+/* Two-up split (Current Operation + Mud Pumps) — panels stay equal height */
+.ddmlu-split { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
+.ddmlu .panel { margin-bottom: 16px; }
+.ddmlu-split .panel { margin-bottom: 0; }
+
+/* Tables (activity log + surveys) */
+.ddmlu-scroll { overflow-x: auto; }
+.ddmlu-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.ddmlu-table th {
+  text-align: left; font-size: 10.5px; letter-spacing: 0.05em; text-transform: uppercase;
+  color: var(--dim); font-weight: 600; padding: 7px 12px; border-bottom: 1px solid var(--border2);
+  white-space: nowrap;
+}
+.ddmlu-table th.num, .ddmlu-table td.num { text-align: right; }
+.ddmlu-table td { padding: 9px 12px; border-bottom: 1px solid var(--border); color: var(--text); vertical-align: top; }
+.ddmlu-table tbody tr:hover { background: var(--hover); }
+.ddmlu-table .ddmlu-time { white-space: nowrap; color: var(--text); width: 1%; }
+.ddmlu-table .ddmlu-act { line-height: 1.45; min-width: 280px; }
+
+/* Current Operation highlight box */
+.ddmlu-curop-box {
+  background: var(--panel); border: 1px solid var(--border2); border-left: 3px solid var(--green);
+  border-radius: 8px; padding: 14px 16px; font-size: 14px; font-weight: 600; color: var(--text);
+  line-height: 1.5; letter-spacing: 0.01em;
+}
+
+/* Spec definition list (mud pumps & hole) */
+.ddmlu-spec { display: flex; flex-direction: column; gap: 0; }
+.ddmlu-spec-row {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 14px;
+  padding: 8px 0; border-bottom: 1px solid var(--border);
+}
+.ddmlu-spec-row:last-child { border-bottom: none; }
+.ddmlu-spec-row dt { font-size: 12px; color: var(--muted); }
+.ddmlu-spec-row dd { font-size: 12.5px; color: var(--text); font-weight: 600; text-align: right; }
+
+/* Surveys + inclination chart side by side */
+.ddmlu-surv-grid { display: grid; grid-template-columns: 1fr 340px; gap: 18px; align-items: start; }
+.ddmlu-chart { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+.ddmlu-chart svg { width: 100%; height: auto; display: block; }
+.ddmlu-chart-empty { font-size: 12px; color: var(--muted); padding: 20px 0; text-align: center; }
+.ddmlu-axis-lbl { fill: var(--dim); font-size: 9px; font-family: 'JetBrains Mono', ui-monospace, monospace; }
+.ddmlu-axis-lbl.plan { fill: var(--amber); font-weight: 700; }
+
+/* Personnel groups */
+.ddmlu-people { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.ddmlu-pgroup { background: var(--panel); border: 1px solid var(--border); border-radius: 9px; padding: 13px 15px; border-top: 2px solid var(--border2); }
+.ddmlu-pgroup.g-dd { border-top-color: var(--green); }
+.ddmlu-pgroup.g-mwd { border-top-color: var(--blue); }
+.ddmlu-pgroup.g-ongc { border-top-color: var(--amber); }
+.ddmlu-pgroup-h { font-size: 10.5px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); font-weight: 700; margin-bottom: 10px; }
+.ddmlu-plist { list-style: none; display: flex; flex-direction: column; gap: 7px; }
+.ddmlu-plist li { font-size: 13px; color: var(--text); font-weight: 500; }
+
+@media (max-width: 1100px) {
+  .ddmlu-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ddmlu-split { grid-template-columns: 1fr; }
+  .ddmlu-surv-grid { grid-template-columns: 1fr; }
+  .ddmlu-people { grid-template-columns: 1fr; }
+}
+@media (max-width: 620px) {
+  .ddmlu-kpis { grid-template-columns: 1fr; }
+}
+
+/* --- DD/MLU: additions for the full 4-tab build (tiles with pill/side, Overview
+   two-column layout, panel header controls, inventory tables, cycle context) --- */
+.ddmlu-kpis-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+/* Tile value row: number + optional pill (badge) / side (muted tag, pushed right) */
+.ddmlu-kpi .dk-main { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.ddmlu-kpi .dk-num.sm { font-size: 17px; font-weight: 700; letter-spacing: 0.01em; word-break: break-word; }
+.ddmlu-kpi .dk-num.green { color: var(--green); }
+.ddmlu-kpi .dk-pill {
+  margin-left: auto; font-size: 10px; font-weight: 700; letter-spacing: 0.03em;
+  padding: 3px 9px; border-radius: 999px; background: var(--panel);
+  border: 1px solid var(--k, var(--border2)); color: var(--k, var(--muted));
+}
+.ddmlu-kpi .dk-side { margin-left: auto; font-size: 11px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+
+/* Overview: activity log (left) + stacked info panels (right) */
+.ddmlu-ov-grid { display: grid; grid-template-columns: 1fr 360px; gap: 14px; margin-bottom: 16px; align-items: start; }
+.ddmlu-ov-grid > .panel { margin-bottom: 0; }
+.ddmlu-ov-right { display: flex; flex-direction: column; gap: 14px; }
+.ddmlu-ov-right .panel { margin-bottom: 0; }
+.ddmlu-ov-right .ddmlu-people { grid-template-columns: 1fr; }
+
+/* Panel header with a right-aligned control (toggle / badge) */
+.ddmlu-ph { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.ddmlu-ph h3 { margin-bottom: 2px; }
+
+/* "In Progress" badge in Current Operation */
+.ddmlu-badge { font-size: 10px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; padding: 4px 10px; border-radius: 999px; white-space: nowrap; }
+.ddmlu-badge.ip { background: rgba(62,143,224,0.16); color: var(--blue); border: 1px solid var(--blue); }
+
+.ddmlu-spec-tight { margin-top: 12px; }
+.ddmlu-spec-tight .ddmlu-spec-row { padding: 6px 0; }
+
+/* Green-highlighted numeric value (Cum. Meterage, BRT 24h > 0) */
+.ddmlu-val-green { color: var(--green); font-weight: 700; }
+
+/* Cosmetic #1 / #2 set toggle */
+.ddmlu-seg { display: inline-flex; gap: 2px; background: var(--panel); border: 1px solid var(--border2); border-radius: 8px; padding: 2px; flex: none; }
+.ddmlu-seg-btn {
+  appearance: none; border: none; background: transparent; cursor: pointer; font: inherit;
+  font-size: 12px; font-weight: 700; color: var(--muted); padding: 4px 12px; border-radius: 6px;
+}
+.ddmlu-seg-btn.on { background: var(--card); color: var(--green); box-shadow: 0 1px 2px rgba(0,0,0,0.12); }
+.ddmlu-seg-btn:focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
+
+/* Long inventory text wraps rather than forcing a wide scroll */
+.ddmlu-table .ddmlu-serials { white-space: normal; line-height: 1.4; min-width: 180px; color: var(--text); }
+.ddmlu-table .ddmlu-cat { white-space: normal; line-height: 1.45; min-width: 240px; }
+
+/* Cycle-context callout box */
+.ddmlu-context { margin-top: 14px; background: var(--panel); border: 1px solid var(--border2); border-left: 3px solid var(--amber); border-radius: 8px; padding: 12px 14px; }
+.ddmlu-context-h { font-size: 10.5px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--amber); font-weight: 700; margin-bottom: 6px; }
+.ddmlu-context-body { font-size: 12.5px; color: var(--text); line-height: 1.55; }
+
+@media (max-width: 1100px) {
+  .ddmlu-kpis-3 { grid-template-columns: 1fr; }
+  .ddmlu-ov-grid { grid-template-columns: 1fr; }
+}
+
+/* DD/MLU report selector in the top bar (portaled into #topbar-slot) */
+.ddmlu-selbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; }
+.ddmlu-sel { display: inline-flex; align-items: center; gap: 6px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--dim); font-weight: 700; }
+.ddmlu-sel select, .ddmlu-sel input {
+  font-size: 12.5px; text-transform: none; letter-spacing: 0; font-weight: 500;
+  padding: 6px 9px; border-radius: 8px; border: 1px solid var(--border2);
+  background: var(--panel); color: var(--text);
+}
+.ddmlu-sel select { min-width: 90px; cursor: pointer; }
+.ddmlu-sel input[type="date"] { min-width: 138px; }
+.ddmlu-sel select:focus-visible, .ddmlu-sel input:focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
