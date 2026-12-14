@@ -112,5 +112,61 @@ export async function loadDDMLUReport(contract, set, date) {
     contractName: contract,
     setType: set,
   }
+  // report.derived_tool_hours (AI cross-check) passes through untouched when present.
   return report
+}
+
+// Per-tool hours for the "Operating & Circulating Hours" tab:
+//   crew    = the authoritative crew-entered value, or null when the crew left the matrix
+//             blank (the whole op/standby/zero row is 0 — the extractor coerces blank → 0).
+//   derived = the AI-derived value, or null when no derivation was stored.
+// Derived NEVER overwrites crew; the two live in separate namespaces.
+export function toolHours(report, tool) {
+  const key = String(tool || '').toLowerCase()
+  const osz = report?.hours?.opStandbyZero?.[key] || null
+  const crewFilled = osz && ((Number(osz.op) || 0) + (Number(osz.standby) || 0) + (Number(osz.zero) || 0)) > 0
+  const crew = crewFilled
+    ? { operating: Number(osz.op) || 0, standby: Number(osz.standby) || 0, zero: Number(osz.zero) || 0 }
+    : null
+  const d = report?.derived_tool_hours?.[key] || null
+  const derived = d
+    ? { brt: d.brt ?? null, art: d.art ?? null, operating: d.operating ?? null, standby: d.standby ?? null }
+    : null
+  return { crew, derived }
+}
+
+// Per-date AI-derived series for the DD Intelligence trend charts, over ALL reports of a
+// contract+set (ascending). Each point carries the cycle-level (shared, = the MWD default
+// rollup) brt/art/operating/standby + utilisation% + the day's summary + flags. Dates with
+// no stored derivation are omitted (the chart shows an honest "waiting for data" state when
+// none exist). NOTE: reads each report's `data` jsonb; fine at per-contract report volumes.
+export async function loadDerivedTrend(contract, set) {
+  if (!contract || !set) return []
+  const sb = requireClient()
+  const { data, error } = await sb
+    .from('dd_reports')
+    .select('report_date, data')
+    .eq('contract_name', contract)
+    .eq('set_type', set)
+    .order('report_date', { ascending: true })
+  if (error) throw new Error(error.message)
+  const out = []
+  for (const row of data || []) {
+    const d = row.data?.derived_tool_hours
+    if (!d) continue
+    const t = d.mwd || {} // all tools share the cycle by default → MWD = shared rollup
+    const operating = Number(t.operating) || 0
+    const standby = Number(t.standby) || 0
+    const brt = Number(t.brt) || 0
+    const art = Number(t.art) || 0
+    out.push({
+      date: row.report_date,
+      operating, standby, brt, art,
+      utilisation: Math.round((operating / 24) * 100),
+      summary: d.summary || '',
+      flags: d.flags || null,
+      consistent: d.consistent !== false,
+    })
+  }
+  return out
 }

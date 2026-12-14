@@ -6,17 +6,19 @@
 // ALL values come from loadDDMLUReport() (the DB seam in ddmlu.js) — no component
 // hardcodes a report value. Theme-aware via the shared --card/--border/--green/etc
 // tokens; no access gating yet.
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { loadDDMLUReport, getDDMLUAssets, getContractsForAsset, getDDMLUSets, getAvailableDates } from './ddmlu'
-import { fmt1, fmtInt, prettyDate, DASH } from './format'
+import { loadDDMLUReport, getDDMLUAssets, getContractsForAsset, getDDMLUSets, getAvailableDates, toolHours, loadDerivedTrend } from './ddmlu'
+import { fmt1, fmtInt, prettyDate, pctNum, DASH } from './format'
 import { LoadError } from './LoadState'
+import Expandable from './Expandable'
 
 const TABS = [
   { key: 'overview', label: 'Overview' },
   { key: 'equipment', label: 'Equipment Usage & Sets' },
   { key: 'depth', label: 'Drill Depth & Meterage' },
   { key: 'hours', label: 'Operating & Circulating Hours' },
+  { key: 'intel', label: 'DD Intelligence' },
 ]
 
 // Honest placeholder for a genuinely-absent value (never a fabricated number).
@@ -151,6 +153,7 @@ export default function DDMLUView() {
       {tab === 'equipment' && <EquipmentTab r={report} />}
       {tab === 'depth' && <DepthTab r={report} />}
       {tab === 'hours' && <HoursTab r={report} />}
+      {tab === 'intel' && <IntelTab r={report} contract={contract} set={set} />}
     </div>
   )
 }
@@ -750,16 +753,47 @@ function DepthTab({ r }) {
 // ---------------------------------------------------------------------------
 // TAB 4 — Operating & Circulating Hours
 // ---------------------------------------------------------------------------
+// Small "AI" badge (derived, not billing). Theme tokens only — no new colors.
+function AiBadge({ title }) {
+  return <span className="ddmlu-ai-badge" title={title || 'AI-derived cross-check — not a billing figure'}>AI</span>
+}
+
+// One tool's Operating / Standby cells for the matrix: crew value if the crew filled it
+// (authoritative, plain); else the AI-derived value with an "AI" badge + hover; else —.
+function ToolHourCells({ th, summary }) {
+  if (th.crew) {
+    return (
+      <>
+        <td className="num mono">{fmt1(th.crew.operating)}</td>
+        <td className="num mono">{fmt1(th.crew.standby)}</td>
+        <td className="num mono">{fmt1(th.crew.zero)}</td>
+      </>
+    )
+  }
+  if (th.derived) {
+    const hint = summary ? `${summary}` : 'AI-derived cross-check — not a billing figure'
+    return (
+      <>
+        <td className="num mono" title={hint}>{fmt1(th.derived.operating)} <AiBadge title={hint} /></td>
+        <td className="num mono" title={hint}>{fmt1(th.derived.standby)} <AiBadge title={hint} /></td>
+        <td className="num mono">{DASH}</td>
+      </>
+    )
+  }
+  return (<><td className="num mono">{DASH}</td><td className="num mono">{DASH}</td><td className="num mono">{DASH}</td></>)
+}
+
 function HoursTab({ r }) {
   const { hours: ho, header: h } = r
   const active = String(ho.operatingYN || '').toUpperCase() === 'Y'
   const totalBrt = (ho.mwdBrtHrs ?? 0) + (ho.sdmmBrtHrs ?? 0) + (ho.jarBrtHrs ?? 0)
-  const osz = ho.opStandbyZero || {}
-  const oszRows = [
-    { svc: 'MWD', ...(osz.mwd || {}) },
-    { svc: 'SDMM', ...(osz.sdmm || {}) },
-    { svc: 'JAR', ...(osz.jar || {}) },
+  const derived = r.derived_tool_hours || null
+  const rows = [
+    { svc: 'MWD', th: toolHours(r, 'mwd') },
+    { svc: 'SDMM', th: toolHours(r, 'sdmm') },
+    { svc: 'JAR', th: toolHours(r, 'jar') },
   ]
+  const anyDerivedShown = rows.some((row) => !row.th.crew && row.th.derived)
   return (
     <>
       <div className="ddmlu-kpis">
@@ -776,7 +810,7 @@ function HoursTab({ r }) {
       <div className="ddmlu-split">
         <FieldTable
           title="Operating Hours & Circulating Breakdown"
-          sub="Exact values from DPR #8 Hours & Circulation Hrs blocks"
+          sub={`Exact values from DPR #${h.reportNo ?? DASH} Hours & Circulation Hrs blocks`}
           cols={['Parameter', `DPR #${h.reportNo ?? DASH} Value`]}
           rows={[
             { field: 'Operating Y/N', value: txt(ho.operatingYN) },
@@ -790,19 +824,20 @@ function HoursTab({ r }) {
         />
         <div className="panel">
           <h3>Tool Operating / Standby / Zero Summary</h3>
-          <div className="psub">DPR #{h.reportNo ?? DASH} bottom summary matrix (MWD, SDMM, JAR)</div>
+          <div className="psub">
+            DPR #{h.reportNo ?? DASH} bottom summary matrix (MWD, SDMM, JAR)
+            {anyDerivedShown && <> · <AiBadge /> = AI-derived where the crew left it blank</>}
+          </div>
           <div className="ddmlu-scroll">
             <table className="ddmlu-table">
               <thead>
                 <tr><th>Service</th><th className="num">Operating</th><th className="num">Standby</th><th className="num">Zero</th></tr>
               </thead>
               <tbody>
-                {oszRows.map((row) => (
+                {rows.map((row) => (
                   <tr key={row.svc}>
                     <td><b>{row.svc}</b></td>
-                    <td className="num mono">{fmt1(row.op)}</td>
-                    <td className="num mono">{fmt1(row.standby)}</td>
-                    <td className="num mono">{fmt1(row.zero)}</td>
+                    <ToolHourCells th={row.th} summary={derived?.summary} />
                   </tr>
                 ))}
               </tbody>
@@ -814,6 +849,259 @@ function HoursTab({ r }) {
           </div>
         </div>
       </div>
+
+      {/* AI-derived per-block cross-check — ALWAYS shown when a derivation exists, even
+          when crew values are present (a discrepancy check). Never a billing figure. */}
+      {derived && <DerivedBlockPanel derived={derived} />}
+    </>
+  )
+}
+
+// The AI block-by-block classification table (start-end · hours · location · state ·
+// reason). Shared by the Hours tab cross-check and the DD Intelligence tab.
+function BlockTable({ blocks = [] }) {
+  if (blocks.length === 0) return <div className="ddmlu-empty">No classified blocks.</div>
+  return (
+    <div className="ddmlu-scroll">
+      <table className="ddmlu-table">
+        <thead>
+          <tr><th>Start</th><th>End</th><th className="num">Hours</th><th>Location</th><th>State</th><th>Reason</th></tr>
+        </thead>
+        <tbody>
+          {blocks.map((b, i) => (
+            <tr key={i}>
+              <td className="mono">{txt(b.start)}</td>
+              <td className="mono">{txt(b.end)}</td>
+              <td className="num mono">{fmt1(b.hours)}</td>
+              <td>{b.location === 'brt' ? 'BRT (in hole)' : b.location === 'art' ? 'ART (surface)' : txt(b.location)}</td>
+              <td>{txt(b.state)}</td>
+              <td>{txt(b.reason)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+// Hours-tab cross-check panel: the block table under an "AI-derived cross-check" header.
+function DerivedBlockPanel({ derived, title = 'AI-derived cross-check — not a billing figure' }) {
+  return (
+    <div className="panel ddmlu-ai-panel">
+      <div className="ddmlu-ph">
+        <div>
+          <h3>{title} <AiBadge /></h3>
+          <div className="psub">
+            Operation log classified by tool location (BRT/ART) and billing state.
+            Standby vs zero is a contract-terms call.
+            {derived.block_total != null && <> · re-summed {fmt1(derived.block_total)} h{derived.consistent ? '' : ' ⚠ (not ~24h)'}</>}
+          </div>
+        </div>
+      </div>
+      <BlockTable blocks={derived?.blocks || []} />
+    </div>
+  )
+}
+
+// A "Downhole events" line: any true flag rendered as an alert chip, plus flags.note.
+function DownholeEvents({ flags }) {
+  const events = []
+  if (flags?.lost_in_hole) events.push('Lost-in-hole')
+  if (flags?.stuck_pipe) events.push('Stuck pipe')
+  if (flags?.fishing) events.push('Fishing')
+  if (flags?.jarring) events.push('Jarring')
+  return (
+    <div className="ddmlu-downhole">
+      <span className="ddmlu-downhole-h">Downhole events:</span>{' '}
+      {events.length === 0
+        ? <span className="ddmlu-ok">Clear</span>
+        : events.map((e) => <span key={e} className="ddmlu-alert-chip">{e}</span>)}
+      {has(flags?.note) && <span className="ddmlu-downhole-note"> — {flags.note}</span>}
+    </div>
+  )
+}
+
+// Reusable multi-series per-day line trend (reuses the Depth-vs-Days / DowntimeTrend
+// interaction pattern: responsive SVG, ENLARGED-ONLY cursor tooltip showing the day's
+// value(s) + AI summary, click-to-enlarge via <Expandable>). Theme tokens only.
+function TrendChart({ title, subtitle, points, series, loading, unit = 'h', yMaxFixed, yStep = 4, enlarged }) {
+  const pts = points || []
+  const n = pts.length
+  const [tip, setTip] = useState(null)
+  const wrapRef = useRef(null)
+  const posFrom = (e) => {
+    const r = wrapRef.current?.getBoundingClientRect()
+    if (!r) return { x: 12, y: 12 }
+    const TW = 260, TH = 150
+    const cx = Number.isFinite(e.clientX) ? e.clientX : r.left + 48
+    const cy = Number.isFinite(e.clientY) ? e.clientY : r.top + 48
+    let x = cx - r.left + 14
+    let y = cy - r.top + 14
+    if (x + TW > r.width) x = (cx - r.left) - TW - 14
+    if (y + TH > r.height) y = r.height - TH - 6
+    return { x: Math.max(4, x), y: Math.max(4, y) }
+  }
+  const showTip = (payload) => (e) => { if (enlarged) setTip({ ...payload, ...posFrom(e) }) }
+  const moveTip = (e) => { if (enlarged) setTip((t) => (t ? { ...t, ...posFrom(e) } : t)) }
+  const hideTip = () => setTip(null)
+  const hoverProps = (payload) => (enlarged
+    ? { onMouseEnter: showTip(payload), onMouseMove: moveTip, onMouseLeave: hideTip, onClick: showTip(payload), onFocus: showTip(payload), onBlur: hideTip, tabIndex: 0, style: { cursor: 'pointer' } }
+    : {})
+
+  const yMax = useMemo(() => {
+    if (yMaxFixed != null) return yMaxFixed
+    let max = 0
+    for (const p of (points || [])) for (const s of series) max = Math.max(max, Number(p[s.key]) || 0)
+    return Math.max(Math.ceil(max / yStep) * yStep, yStep)
+  }, [points, series, yMaxFixed, yStep])
+
+  const W = 720, H = 300, P = { l: 46, r: 16, t: 16, b: 40 }
+  const denom = Math.max(n - 1, 1)
+  const x = (i) => P.l + (i / denom) * (W - P.l - P.r)
+  const y = (v) => (H - P.b) - ((Number(v) || 0) / yMax) * (H - P.t - P.b)
+  const yticks = 4
+  const step = Math.max(1, Math.ceil(n / 6))
+
+  return (
+    <div className="panel accent ddmlu-ai-panel" style={{ '--k': series[0]?.color || 'var(--green)' }}>
+      <div className="sec-h" style={{ margin: '0 0 2px' }}><h3>{title} <AiBadge /></h3></div>
+      <div className="psub">{subtitle}</div>
+      {loading ? (
+        <div className="ddmlu-empty">Loading trend…</div>
+      ) : n === 0 ? (
+        <div className="npt-empty">Waiting for AI-derived data across reports.</div>
+      ) : (
+        <>
+          <div className="scatter-wrap dvd-chart-wrap" ref={wrapRef}>
+            <svg viewBox={`0 0 ${W} ${H}`} className="scatter" preserveAspectRatio="xMidYMid meet">
+              {Array.from({ length: yticks + 1 }).map((_, i) => {
+                const v = (yMax * i) / yticks
+                const yy = y(v)
+                return (
+                  <g key={`y${i}`}>
+                    <line x1={P.l} y1={yy} x2={W - P.r} y2={yy} className="grid" />
+                    <text x={P.l - 8} y={yy + 3} className="tick" textAnchor="end">{Math.round(v)}</text>
+                  </g>
+                )
+              })}
+              <line x1={P.l} y1={P.t} x2={P.l} y2={H - P.b} className="axis" />
+              <line x1={P.l} y1={H - P.b} x2={W - P.r} y2={H - P.b} className="axis" />
+              {pts.map((p, i) => (i % step === 0 || i === n - 1) ? (
+                <text key={`x${i}`} x={x(i)} y={H - P.b + 16} className="tick" textAnchor="middle">{prettyDate(p.date).replace(/ \d{4}$/, '')}</text>
+              ) : null)}
+              {series.map((s) => {
+                const linePath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${x(i).toFixed(1)},${y(p[s.key]).toFixed(1)}`).join(' ')
+                return <g key={s.key}>
+                  {n > 1 && <path d={linePath} fill="none" stroke={s.color} strokeWidth="2" />}
+                  {pts.map((p, i) => (
+                    <circle key={`${s.key}${i}`} cx={x(i)} cy={y(p[s.key])} r="3.2" fill={s.color} stroke="var(--card)" strokeWidth="1"
+                      {...hoverProps({ date: p.date, summary: p.summary, values: series.map((ss) => ({ label: ss.label, val: p[ss.key], color: ss.color })) })} />
+                  ))}
+                </g>
+              })}
+              <text x={14} y={(P.t + H - P.b) / 2} className="axlbl" transform={`rotate(-90 14 ${(P.t + H - P.b) / 2})`} textAnchor="middle">{unit === '%' ? 'Utilisation %' : 'Hours'}</text>
+            </svg>
+            {enlarged && tip && (
+              <div className="dvd-tip" style={{ left: tip.x, top: tip.y }} role="tooltip">
+                <div className="tip-h">{prettyDate(tip.date)}</div>
+                <div className="tip-meta">
+                  {tip.values.map((v) => (
+                    <span key={v.label} style={{ marginRight: 8 }}><i className="ldot" style={{ background: v.color }} /> {v.label}: <b>{fmt1(v.val)}{unit === '%' ? '%' : ''}</b></span>
+                  ))}
+                </div>
+                <div className="tip-reason">{has(tip.summary) ? tip.summary : '(no summary)'}</div>
+              </div>
+            )}
+          </div>
+          <div className="ilt-legend depth-legend">
+            {series.map((s) => <span key={s.key}><i className="ldot" style={{ background: s.color }} />{s.label}</span>)}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+// NEW TAB: DD Intelligence — everything here is AI-derived from data.derived_tool_hours.
+function IntelTab({ r, contract, set }) {
+  const d = r.derived_tool_hours || null
+  const [trend, setTrend] = useState(null)
+  const [trendErr, setTrendErr] = useState(null)
+
+  useEffect(() => {
+    let cancelled = false
+    setTrend(null)
+    setTrendErr(null)
+    loadDerivedTrend(contract, set)
+      .then((t) => { if (!cancelled) setTrend(t) })
+      .catch((e) => { if (!cancelled) setTrendErr(e.message) })
+    return () => { cancelled = true }
+  }, [contract, set])
+
+  const cyc = d?.mwd || null // all tools share the cycle by default → MWD = shared rollup
+  const util = cyc ? Math.round((cyc.operating / 24) * 100) : null
+  const flags = d?.flags || null
+  const downhole = (() => {
+    if (!flags) return { label: DASH, alert: false }
+    if (flags.lost_in_hole) return { label: 'Lost-in-hole', alert: true }
+    if (flags.stuck_pipe) return { label: 'Stuck', alert: true }
+    if (flags.fishing) return { label: 'Fishing', alert: true }
+    if (flags.jarring) return { label: 'Jarring', alert: true }
+    return { label: 'Clear', alert: false }
+  })()
+
+  const loadingTrend = trend == null && !trendErr
+
+  return (
+    <>
+      <div className="ddmlu-ai-tabnote">AI Interpretation — cross-check, not a billing figure <AiBadge /></div>
+
+      {!d ? (
+        <div className="panel"><div className="ddmlu-empty">No AI derivation stored for this report (the derivation step is skipped on any API/parse failure).</div></div>
+      ) : (
+        <>
+          {/* 4a — KPI tiles (selected report), each AI-badged. */}
+          <div className="ddmlu-kpis">
+            <Tile k="var(--amber)" label={<>BRT Hrs <AiBadge /></>} value={fmt1(cyc?.brt)} unit="hrs" size="sm" sub="Below rotary table (in hole)" />
+            <Tile k="var(--blue)" label={<>ART Hrs <AiBadge /></>} value={fmt1(cyc?.art)} unit="hrs" size="sm" sub="Above rotary table (surface)" />
+            <Tile k="var(--green)" label={<>Operating Hrs <AiBadge /></>} value={fmt1(cyc?.operating)} unit="hrs" size="sm" />
+            <Tile k="var(--text)" label={<>Standby Hrs <AiBadge /></>} value={fmt1(cyc?.standby)} unit="hrs" size="sm" />
+            <Tile k="var(--green)" label={<>Utilisation <AiBadge /></>} value={util == null ? DASH : pctNum(util)} unit="%" size="sm" sub="operating / 24h" />
+            <Tile k={downhole.alert ? 'var(--red-solid)' : 'var(--green)'} label={<>Downhole Status <AiBadge /></>}
+              value={downhole.alert ? <span className="ddmlu-alert">{downhole.label}</span> : downhole.label} size="sm"
+              sub={has(flags?.note) ? flags.note : (downhole.alert ? '' : 'No downhole events')} />
+          </div>
+
+          {/* 4b — per-day trend charts over all reports of this contract+set. */}
+          <div className="ddmlu-trend-grid">
+            <Expandable>
+              <TrendChart title="Operating vs Standby (per day)" subtitle={`AI-derived · ${contract} / ${set}`} points={trend} loading={loadingTrend}
+                series={[{ key: 'operating', label: 'Operating', color: 'var(--green)' }, { key: 'standby', label: 'Standby', color: 'var(--amber)' }]} />
+            </Expandable>
+            <Expandable>
+              <TrendChart title="BRT vs ART (per day)" subtitle={`AI-derived · ${contract} / ${set}`} points={trend} loading={loadingTrend}
+                series={[{ key: 'brt', label: 'BRT (in hole)', color: 'var(--blue)' }, { key: 'art', label: 'ART (surface)', color: 'var(--dim)' }]} />
+            </Expandable>
+            <Expandable>
+              <TrendChart title="Utilisation % (per day)" subtitle={`operating / 24h · ${contract} / ${set}`} points={trend} loading={loadingTrend}
+                series={[{ key: 'utilisation', label: 'Utilisation', color: 'var(--green)' }]} unit="%" yMaxFixed={100} yStep={25} />
+            </Expandable>
+          </div>
+
+          {/* 4c — AI interpretation: summary → per-block table → downhole events. */}
+          <div className="panel ddmlu-ai-panel">
+            <div className="ddmlu-ph">
+              <div>
+                <h3>AI Interpretation <AiBadge /></h3>
+                <div className="psub">Standby vs zero is a contract-terms call.{d.block_total != null && <> · re-summed {fmt1(d.block_total)} h{d.consistent ? '' : ' ⚠ (not ~24h)'}</>}</div>
+              </div>
+            </div>
+            <div className="ddmlu-ai-summary">{has(d.summary) ? d.summary : <span className="ddmlu-nr">— no summary</span>}</div>
+            <BlockTable blocks={d.blocks || []} />
+            <DownholeEvents flags={flags} />
+          </div>
+        </>
+      )}
     </>
   )
 }
