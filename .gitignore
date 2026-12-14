@@ -51,6 +51,8 @@ coverage/
 
 # Sample / real rig DDR data — must never be committed
 samples/
+# DD/MLU sample reports (real report data) — must never be committed
+data/ddmlu-samples/
 
 # Google OAuth secrets — must never be committed
 google-credentials.json

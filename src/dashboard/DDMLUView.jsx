@@ -3,12 +3,12 @@
 // Four tabs: Overview · Equipment Usage & Sets · Drill Depth & Meterage ·
 // Operating & Circulating Hours. Built to the transcribed mockups.
 //
-// ALL values come from loadDDMLUReport() (the mock seam in ddmlu.js) — no component
+// ALL values come from loadDDMLUReport() (the DB seam in ddmlu.js) — no component
 // hardcodes a report value. Theme-aware via the shared --card/--border/--green/etc
 // tokens; no access gating yet.
 import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { loadDDMLUReport, getDDMLUAssets, getContractsForAsset, getDDMLUSets, DDMLU_DEFAULTS } from './ddmlu'
+import { loadDDMLUReport, getDDMLUAssets, getContractsForAsset, getDDMLUSets, getAvailableDates } from './ddmlu'
 import { fmt1, fmtInt, prettyDate, DASH } from './format'
 import { LoadError } from './LoadState'
 
@@ -40,38 +40,74 @@ const shortContract = (c) => { const i = String(c).indexOf('_'); return i >= 0 ?
 export default function DDMLUView() {
   const [tab, setTab] = useState('overview')
   const [report, setReport] = useState(null)
+  const [loading, setLoading] = useState(true)
   const [err, setErr] = useState(null)
   const [reloadKey, setReloadKey] = useState(0)
 
-  // Report selector (Asset → Contract → Set → Date). Options are MOCK lists for now.
-  const [asset, setAsset] = useState(DDMLU_DEFAULTS.asset)
-  const [contract, setContract] = useState(DDMLU_DEFAULTS.contract)
-  const [set, setSet] = useState(DDMLU_DEFAULTS.set)
-  const [date, setDate] = useState(DDMLU_DEFAULTS.date)
+  // Report selector (Asset → Contract → Set → Date). Option lists are DB-backed and
+  // loaded via effects; the selection defaults to first asset → its first contract →
+  // Main Set → most recent available date.
+  const [assets, setAssets] = useState([])
+  const [contracts, setContracts] = useState([])
+  const [dates, setDates] = useState([])
+  const [asset, setAsset] = useState('')
+  const [contract, setContract] = useState('')
+  const [set, setSet] = useState('Main Set')
+  const [date, setDate] = useState('')
   const [slot, setSlot] = useState(null) // top-bar portal target
 
-  const assets = useMemo(() => getDDMLUAssets(), [])
   const sets = useMemo(() => getDDMLUSets(), [])
-  const contracts = useMemo(() => getContractsForAsset(asset), [asset])
 
-  // Cascade resets: changing Asset resets Contract (→ its first), changing Contract
-  // resets Set (→ Main Set). Date is independent.
-  const onAsset = (a) => { setAsset(a); setContract(getContractsForAsset(a)[0] || ''); setSet('Main Set') }
-  const onContract = (c) => { setContract(c); setSet('Main Set') }
+  // Cascade reset handlers: changing Asset clears Contract/Date (the effects refill
+  // them → first contract, Main Set, most-recent date). Changing Contract/Set clears
+  // Date (→ most recent for the new selection).
+  const onAsset = (a) => { setAsset(a); setContract(''); setDate(''); setSet('Main Set') }
+  const onContract = (c) => { setContract(c); setSet('Main Set'); setDate('') }
+  const onSet = (s) => { setSet(s); setDate('') }
+  const onDate = (d) => setDate(d)
 
   // Resolve the top-bar slot after mount so the selector bar can be portaled beside
   // the search bar (same pattern the Fleet header strip uses).
   useEffect(() => { setSlot(document.getElementById('topbar-slot')) }, [])
 
-  // Load whenever the selection changes. The mock loader returns the same body for any
-  // selection (one sample), so the previous report is kept during the (instant) reload
-  // instead of flashing a loading state — the header labels update from the selection.
+  // 1) Load the asset list once; default to the first asset.
   useEffect(() => {
     let cancelled = false
+    getDDMLUAssets()
+      .then((a) => { if (cancelled) return; setAssets(a); setAsset((prev) => prev || a[0] || '') })
+      .catch((e) => { if (!cancelled) setErr(e.message) })
+    return () => { cancelled = true }
+  }, [reloadKey])
+
+  // 2) Load contracts for the selected asset; default to the first contract.
+  useEffect(() => {
+    if (!asset) { setContracts([]); setContract(''); return }
+    let cancelled = false
+    getContractsForAsset(asset)
+      .then((list) => { if (cancelled) return; setContracts(list); setContract(list[0] || '') })
+      .catch((e) => { if (!cancelled) setErr(e.message) })
+    return () => { cancelled = true }
+  }, [asset, reloadKey])
+
+  // 3) Load the available dates for contract+set; default to the most recent.
+  useEffect(() => {
+    if (!contract) { setDates([]); setDate(''); return }
+    let cancelled = false
+    getAvailableDates(contract, set)
+      .then((ds) => { if (cancelled) return; setDates(ds); setDate(ds[0] || '') })
+      .catch((e) => { if (!cancelled) setErr(e.message) })
+    return () => { cancelled = true }
+  }, [contract, set, reloadKey])
+
+  // 4) Load the report for the full selection. Null (no row) → empty state.
+  useEffect(() => {
+    if (!contract || !date) { setReport(null); setLoading(false); return }
+    let cancelled = false
+    setLoading(true)
     setErr(null)
     loadDDMLUReport(contract, set, date)
-      .then((r) => { if (!cancelled) setReport(r) })
-      .catch((e) => { if (!cancelled) setErr(e.message) })
+      .then((r) => { if (cancelled) return; setReport(r); setLoading(false) })
+      .catch((e) => { if (cancelled) return; setErr(e.message); setLoading(false) })
     return () => { cancelled = true }
   }, [contract, set, date, reloadKey])
 
@@ -82,14 +118,15 @@ export default function DDMLUView() {
       asset={asset} assets={assets}
       contract={contract} contracts={contracts}
       set={set} sets={sets}
-      date={date}
-      onAsset={onAsset} onContract={onContract} onSet={setSet} onDate={setDate}
+      date={date} dates={dates}
+      onAsset={onAsset} onContract={onContract} onSet={onSet} onDate={onDate}
     />,
     slot,
   )
 
-  if (err) return <div className="wrap"><LoadError message={err} onRetry={() => setReloadKey((k) => k + 1)} /></div>
-  if (!report) return <>{selectorBar}<div className="wrap"><div className="state">Loading DD/MLU report…</div></div></>
+  if (err) return <>{selectorBar}<div className="wrap"><LoadError message={err} onRetry={() => setReloadKey((k) => k + 1)} /></div></>
+  if (loading) return <>{selectorBar}<div className="wrap"><div className="state">Loading DD/MLU report…</div></div></>
+  if (!report) return <>{selectorBar}<div className="wrap ddmlu"><EmptyState asset={asset} contract={contract} set={set} date={date} contracts={contracts} dates={dates} /></div></>
 
   return (
     <div className="wrap ddmlu">
@@ -114,6 +151,20 @@ export default function DDMLUView() {
       {tab === 'equipment' && <EquipmentTab r={report} />}
       {tab === 'depth' && <DepthTab r={report} />}
       {tab === 'hours' && <HoursTab r={report} />}
+    </div>
+  )
+}
+
+// Clean empty state shown when the selection resolves to no report — distinguishes
+// "asset has no contracts", "contract/set has no reports", and "no report on this date".
+function EmptyState({ asset, contract, set, date, contracts, dates }) {
+  let msg
+  if (!contract || contracts.length === 0) msg = `No active contracts for ${asset || 'this asset'}.`
+  else if (!date || dates.length === 0) msg = `No reports for ${contract} / ${set}.`
+  else msg = `No report for ${contract} / ${set} on ${prettyDate(date)}.`
+  return (
+    <div className="panel">
+      <div className="ddmlu-empty">{msg}</div>
     </div>
   )
 }
@@ -158,7 +209,7 @@ function HeaderStrip({ h, sel = {} }) {
 
 // Cascading report selector, portaled into the top bar beside the search (only while the
 // DD/MLU view is mounted). Asset → Contract → Set → Date.
-function SelectorBar({ asset, assets, contract, contracts, set, sets, date, onAsset, onContract, onSet, onDate }) {
+function SelectorBar({ asset, assets, contract, contracts, set, sets, date, dates, onAsset, onContract, onSet, onDate }) {
   return (
     <div className="ddmlu-selbar" role="group" aria-label="DD/MLU report selector">
       <label className="ddmlu-sel">
@@ -187,7 +238,15 @@ function SelectorBar({ asset, assets, contract, contracts, set, sets, date, onAs
       </label>
       <label className="ddmlu-sel">
         <span>Date</span>
-        <input type="date" value={date} onChange={(e) => onDate(e.target.value)} />
+        <select
+          value={dates.length === 0 ? '' : date}
+          onChange={(e) => onDate(e.target.value)}
+          disabled={dates.length === 0}
+        >
+          {dates.length === 0
+            ? <option value="">No reports</option>
+            : dates.map((d) => <option key={d} value={d}>{prettyDate(d)}</option>)}
+        </select>
       </label>
     </div>
   )
