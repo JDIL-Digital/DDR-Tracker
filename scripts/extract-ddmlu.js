@@ -88,6 +88,13 @@ function toTitle(s) {
     .replace(/\b\w/g, (ch) => ch.toUpperCase())
 }
 
+// Clean a personnel name: drop a leading "MR."/"MR " honorific, then Title Case.
+// e.g. "MR. DILIP KUMAR" -> "Dilip Kumar", "VIVEK PRADEEPAN A" -> "Vivek Pradeepan A".
+function cleanPerson(s) {
+  if (!s) return s
+  return toTitle(String(s).trim().replace(/^mr\.?\s+/i, ''))
+}
+
 // Parse '8"(S/N- 7186-2391130-2391126)' -> { size:'8"', serial:'7186-2391130-2391126' }
 function parseSizeSerial(s) {
   if (!s) return { size: null, serial: null }
@@ -216,9 +223,9 @@ export function parseDDMLU(xlsxPath) {
 
   // --- PERSONNEL ---------------------------------------------------------
   const personnel = {
-    jindalDD: [str(ws, 'H10'), str(ws, 'H11')].filter(Boolean),
-    jindalMWD: [str(ws, 'K10'), str(ws, 'K11')].filter(Boolean),
-    ongcReps: [str(ws, 'B10'), str(ws, 'B11'), str(ws, 'E10'), str(ws, 'E11')].filter(Boolean),
+    jindalDD: [str(ws, 'H10'), str(ws, 'H11')].filter(Boolean).map(cleanPerson),
+    jindalMWD: [str(ws, 'K10'), str(ws, 'K11')].filter(Boolean).map(cleanPerson),
+    ongcReps: [str(ws, 'B10'), str(ws, 'B11'), str(ws, 'E10'), str(ws, 'E11')].filter(Boolean).map(cleanPerson),
   }
 
   // --- EQUIPMENT: BRT/ART (labels J50..J55; values to the right in K/L) --
