@@ -41,7 +41,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import Anthropic from '@anthropic-ai/sdk'
-import { getGmailClient, getMessageFull } from './gmail-auth.js'
+import { getGmailClient, getMessageFull, withGmailRetry } from './gmail-auth.js'
 import { getServerClient } from './supabase-server.js'
 import { collectAttachments, headerValue, stripReplyPrefix } from './ddr-match.js'
 import { parseDDMLU } from './extract-ddmlu.js'
@@ -448,7 +448,9 @@ async function listAll(gmail, q) {
   let pageToken
   let pages = 0
   do {
-    const r = await gmail.users.messages.list({ userId: 'me', q, maxResults: 100, pageToken })
+    const r = await withGmailRetry(
+      () => gmail.users.messages.list({ userId: 'me', q, maxResults: 100, pageToken }),
+      { label: 'messages.list' })
     for (const m of r.data.messages || []) ids.push(m.id)
     pageToken = r.data.nextPageToken
     pages++
@@ -513,7 +515,9 @@ async function selectDprXlsx(gmail, messageId, xlsxList) {
 
     let tmpDir
     try {
-      const dl = await gmail.users.messages.attachments.get({ userId: 'me', messageId, id: att.attachmentId })
+      const dl = await withGmailRetry(
+        () => gmail.users.messages.attachments.get({ userId: 'me', messageId, id: att.attachmentId }),
+        { label: `attachments.get(${safeName(att.filename)})` })
       const b64 = dl?.data?.data
       if (b64 == null) throw new Error('Gmail attachments.get returned no data')
       let buf = Buffer.from(b64, 'base64url')
