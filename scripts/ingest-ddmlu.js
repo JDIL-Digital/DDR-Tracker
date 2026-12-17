@@ -291,55 +291,52 @@ export function parseDdmluFilename(filename) {
   return null
 }
 
-// Classify a Gmail message as a DD/MLU report. Pure (static asset check only; the
-// dd_contracts check is a DB call done later). -> matched | flagged | excluded.
+// DD/MLU subject anchors (real subjects vary; identity now comes from the CELLS, not here).
+const DDMLU_SUBJECT_ANCHOR = /\bIADC\s*DPR\b|\bDD\s*Report\b|\bSDMM\s*\/?\s*MWD\b|\bDD\s*\/\s*MLU\b/i
+
+// Classify a Gmail message as a DD/MLU report by a LOOSE anchor: a DD/MLU subject anchor
+// + an .xls/.xlsx attachment. Identity (contract/set/date/asset/well/rig) is read from the
+// workbook CELLS after download and validated against dd_contracts there — NOT from the
+// subject/filename (real filenames vary, e.g. "DPR_GNDIL__E-1400-05.xlsx"). -> matched | excluded.
 export function classifyDdmlu(data) {
   const payload = data.payload
-  const subject = headerValue(payload, 'Subject')
+  const subject = headerValue(payload, 'Subject') || ''
   const atts = collectAttachments(payload)
   const xlsx = atts.filter((a) => /\.xlsx?$/i.test(a.filename))
   const base = { id: data.id, subject }
 
-  const meta = parseDdmluSubject(subject)
-  if (!meta) return { ...base, status: 'excluded', reason: 'subject is not a DD/MLU "…_IADC DPR_DD Report_DD/MM/YYYY"' }
-  if (!xlsx.length) return { ...base, status: 'excluded', reason: 'DD/MLU subject but no .xls/.xlsx attachment' }
-  if (!ASSETS.includes(meta.asset)) {
-    return { ...base, status: 'flagged', reason: `asset prefix "${meta.asset}" not one of the 11 assets`, ...meta, xlsx }
+  if (!DDMLU_SUBJECT_ANCHOR.test(stripReplyPrefix(subject))) {
+    return { ...base, status: 'excluded', reason: 'subject has no DD/MLU anchor (IADC DPR / DD Report / SDMM-MWD)' }
   }
-  return { ...base, status: 'matched', ...meta, xlsx }
+  if (!xlsx.length) return { ...base, status: 'excluded', reason: 'DD/MLU subject but no .xls/.xlsx attachment' }
+  return { ...base, status: 'matched', xlsx }
 }
 
 // ---------------------------------------------------------------------------
-// Save: override the contract header with authoritative metadata, upsert dd_reports.
+// Save: upsert one dd_reports row from a parsed sheet-report (CELL-DRIVEN identity).
+// Idempotent on (contract_name, set_type, report_date). Derived hours (if attached) and
+// parser flags ride along in data / raw_extract.
 // ---------------------------------------------------------------------------
-async function upsertDdmluReport(supabase, { contract, meta, sourceFile }) {
-  // Authoritative override of the parsed header (contract/set/date come from the
-  // email; well/rig confirmed from the filename when available).
-  const h = contract.header
-  h.contractName = meta.contractName
-  h.setType = meta.setType
-  h.report_date = meta.reportDate
-  h.asset = meta.asset
-  if (meta.well) h.well = meta.well
-  if (meta.rig) h.rig = meta.rig
-
-  // Keep `data` as the clean dashboard contract; stash parser flags in raw_extract.
-  const { _flags, ...cleanContract } = contract
+async function upsertDdmluReport(supabase, { report, sourceFile }) {
+  const h = report.header
+  // `data` = the clean dashboard contract (keeps derived_tool_hours if attached);
+  // parser flags + sheet provenance go in raw_extract.
+  const { _flags, _sheet, ...cleanContract } = report
   const row = {
-    contract_name: meta.contractName,
-    set_type: meta.setType,
-    report_date: meta.reportDate,
-    asset: meta.asset,
+    contract_name: h.contractName,
+    set_type: h.setType,
+    report_date: h.report_date,
+    asset: h.asset,
     report_no: h.reportNo != null ? String(h.reportNo) : null,
-    well: meta.well || h.well || null,
-    rig: meta.rig || h.rig || null,
+    well: h.well || null,
+    rig: h.rig || null,
     field: h.field || null,
     job_no: h.jobNo || null,
     client: h.client || null,
     data: cleanContract,
     source_file: sourceFile || null,
     extraction_status: 'ok',
-    raw_extract: { flags: _flags || [] },
+    raw_extract: { flags: _flags || [], sheet: _sheet || null },
   }
 
   const { data: saved, error } = await supabase
@@ -356,9 +353,12 @@ async function upsertDdmluReport(supabase, { contract, meta, sourceFile }) {
   return saved
 }
 
-// Validate the contract name against dd_contracts. Returns { ok, asset } or { ok:false, reason }.
-async function validateContract(supabase, contractName, assetFromSubject) {
-  const { data, error } = await supabase
+// Ensure the (asset, contract_name) row exists in dd_contracts, AUTO-SEEDING it if missing
+// (contract_name is now keyed on asset_rig, so a new rig self-registers its contract on first
+// ingest). Returns { asset, seeded }. Only a genuinely unknown asset code is rejected.
+async function ensureContract(supabase, asset, contractName) {
+  if (!ASSETS.includes(asset)) return { ok: false, reason: `asset "${asset}" not a recognized asset code` }
+  const { data: existing, error } = await supabase
     .from('dd_contracts')
     .select('contract_name, asset')
     .eq('contract_name', contractName)
@@ -369,9 +369,59 @@ async function validateContract(supabase, contractName, assetFromSubject) {
     }
     throw new Error(`dd_contracts lookup failed: ${error.message}`)
   }
-  if (!data) return { ok: false, reason: `contract "${contractName}" not in dd_contracts` }
-  if (!ASSETS.includes(assetFromSubject)) return { ok: false, reason: `asset "${assetFromSubject}" not recognized` }
-  return { ok: true, asset: data.asset }
+  if (existing) return { ok: true, asset: existing.asset, seeded: false }
+  const { error: insErr } = await supabase
+    .from('dd_contracts')
+    .upsert({ asset, contract_name: contractName }, { onConflict: 'contract_name', ignoreDuplicates: true })
+  if (insErr) throw new Error(`dd_contracts auto-seed failed: ${insErr.message}`)
+  return { ok: true, asset, seeded: true }
+}
+
+// ---------------------------------------------------------------------------
+// Ingest a parsed workbook's sheet-reports (CELL-DRIVEN). For each sheet: check cell
+// identity is complete, validate (contract, asset) against dd_contracts — FLAG (never
+// silently drop) if unseeded — then run the failure-isolated derivation and UPSERT one
+// row per (contract_name, set_type, report_date). Shared by the local + Gmail paths.
+// Returns { saved, results:[{label,action}], flaggedSheets:[{label,reason}] }.
+// ---------------------------------------------------------------------------
+async function ingestReports(supabase, reports, { sourceFile, doSave }) {
+  const results = []
+  const flaggedSheets = []
+  let saved = 0
+
+  for (const report of reports) {
+    const h = report.header
+    const label = `${h.contractName ?? '—'} / ${h.setType ?? '—'} / ${h.report_date}`
+
+    // Flag ONLY when there's no parseable asset or rig (the two that key the contract). A missing
+    // report_date can't key a row either, but parseDDMLU only emits dated sheets, so that's belt-and-braces.
+    const missing = []
+    if (!h.asset) missing.push('asset')
+    if (!h.rig) missing.push('rig')
+    if (!h.report_date) missing.push('date')
+    if (missing.length) { flaggedSheets.push({ label, reason: `no parseable ${missing.join(' / ')}` }); continue }
+
+    if (!doSave) {
+      results.push({ label, action: `would auto-seed (if new) + upsert (well ${h.well ?? '—'}, rig ${h.rig ?? '—'}, #${h.reportNo ?? '—'})` })
+      continue
+    }
+
+    let check
+    try { check = await ensureContract(supabase, h.asset, h.contractName) }
+    catch (e) { flaggedSheets.push({ label, reason: truncate(e.message, 100) }); continue }
+    if (!check.ok) { flaggedSheets.push({ label, reason: check.reason }); continue }
+
+    // Failure-isolated derivation (never blocks the upsert), then persist.
+    await attachDerivedToolHours(report, label)
+    try {
+      const row = await upsertDdmluReport(supabase, { report, sourceFile })
+      results.push({ label, action: `UPSERTED id=${row.id} — well ${row.well}, rig ${row.rig}, #${row.report_no}${check.seeded ? ' [auto-seeded contract]' : ''}` })
+      saved++
+    } catch (e) {
+      flaggedSheets.push({ label, reason: truncate(e.message, 100) })
+    }
+  }
+  return { saved, results, flaggedSheets }
 }
 
 // --- Idempotency marker (kind='ddmlu') -------------------------------------
@@ -406,64 +456,91 @@ async function listAll(gmail, q) {
   return ids
 }
 
+// --- Attachment selection: pick the actual daily DPR, not an engineering/plan workbook ------
+// A DD/MLU email can carry several .xlsx: the real daily DPR (sheets named by date) alongside a
+// plan/engineering workbook (WELL PLAN / surveys / per-BHA runs). Filename score prefers "DPR"
+// and penalizes plan markers; the CONTENT (how many date-named report sheets a workbook yields)
+// is the decider, so a mis-named file can never win over one that actually holds daily reports.
+function filenameDprScore(fn) {
+  let s = 0
+  if (/dpr/i.test(fn)) s += 3 // "DPR" anywhere (e.g. DPR_LNCV, LNMF_DPR); no plan workbook carries it
+  if (/well\s*plan|\bsurvey|projection|hydraulic|_bha|\bplan\b|\bplot\b/i.test(fn)) s -= 4
+  if (/dd[_\s-]*reports?\b/i.test(fn)) s -= 2 // engineering "..._DD_REPORTS_..." workbooks
+  return s
+}
+
+// Download + parse each candidate, return the best { att, reports, tmpDir, tmpFile } (most
+// date-named report sheets; filename score breaks ties). Losers' temp dirs are cleaned up.
+// The caller owns best.tmpDir and must rm it. Returns null if nothing parsed.
+async function selectDprXlsx(gmail, messageId, xlsxList) {
+  const ordered = [...xlsxList].sort((a, b) =>
+    filenameDprScore(b.filename) - filenameDprScore(a.filename) ||
+    (/\.xlsx$/i.test(b.filename) ? 1 : 0) - (/\.xlsx$/i.test(a.filename) ? 1 : 0))
+  let best = null
+  for (const att of ordered) {
+    let tmpDir
+    try {
+      const dl = await gmail.users.messages.attachments.get({ userId: 'me', messageId, id: att.attachmentId })
+      const buf = Buffer.from(dl.data.data, 'base64url')
+      tmpDir = mkdtempSync(path.join(tmpdir(), 'ddmlu-'))
+      const tmpFile = path.join(tmpDir, safeName(att.filename))
+      writeFileSync(tmpFile, buf)
+      const reports = parseDDMLU(tmpFile)
+      const cand = { att, reports, tmpDir, tmpFile, count: reports.length, fscore: filenameDprScore(att.filename) }
+      if (!best || cand.count > best.count || (cand.count === best.count && cand.fscore > best.fscore)) {
+        if (best?.tmpDir) { try { rmSync(best.tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } }
+        best = cand
+      } else {
+        rmSync(tmpDir, { recursive: true, force: true })
+      }
+    } catch { if (tmpDir) { try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } } }
+  }
+  return best
+}
+
 // ---------------------------------------------------------------------------
 // LOCAL test path: extract a file on disk + upsert with CLI-supplied metadata.
 // ---------------------------------------------------------------------------
 async function runLocalFile(args) {
   const val = (flag) => { const i = args.indexOf(flag); return i !== -1 ? args[i + 1] : null }
   const file = val('--file')
-  const contractName = val('--contract')
-  const setArg = val('--set')
-  const dateArg = val('--date')
   const doSave = args.includes('--save')
+  if (!file) throw new Error('Local mode needs: --file <xlsx> [--save]  (identity is read from the cells — no --contract/--set/--date)')
 
-  if (!file || !contractName || !setArg || !dateArg) {
-    throw new Error('Local mode needs: --file <xlsx> --contract <name> --set "Main Set|Split Set" --date DD/MM/YYYY [--save]')
+  console.log('DD/MLU ingest — LOCAL FILE mode (multi-sheet, cell-driven identity)')
+  console.log(`Mode    : ${doSave ? 'SAVE (validate + upsert per sheet)' : 'DRY RUN (parse only — no DB, no AI)'}`)
+  console.log(`File    : ${file}\n`)
+
+  const reports = parseDDMLU(path.resolve(file))
+  console.log(`Parsed  : ${reports.length} sheet-report(s)${reports.skipped?.length ? `, ${reports.skipped.length} skipped` : ''}\n`)
+  for (const r of reports) {
+    const h = r.header
+    console.log(`  ${String(r._sheet.name).trim().padEnd(12)} date=${h.report_date}  #${h.reportNo ?? '—'}  contract=${h.contractName ?? '—'}  set=${h.setType ?? '—'}  well=${h.well ?? '—'}  rig=${h.rig ?? '—'}  asset=${h.asset ?? '—'}`)
   }
-  const setType = /split/i.test(setArg) ? 'Split Set' : 'Main Set'
-  const dm = String(dateArg).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/)
-  if (!dm) throw new Error(`--date must be DD/MM/YYYY, got "${dateArg}"`)
-  const reportDate = dmyToISO(dm[1], dm[2], dm[3])
-  if (!reportDate) throw new Error(`--date out of range: "${dateArg}"`)
-  const asset = contractName.split('_')[0].trim()
+  for (const s of reports.skipped || []) console.log(`  (skipped) ${JSON.stringify(s.sheet)} — ${s.why}`)
+  const dates = reports.map((r) => r.header.report_date).filter(Boolean).sort()
+  if (dates.length) console.log(`\n  latest report_date = ${dates[dates.length - 1]}  (${reports.length} reports)`)
 
-  // Filename may carry setType/well/rig; use it only to augment (local sample won't match).
-  const fromName = parseDdmluFilename(path.basename(file))
-  const meta = {
-    contractName,
-    setType,
-    reportDate,
-    asset,
-    well: fromName?.well || null,
-    rig: fromName?.rig || null,
-  }
-
-  console.log('DD/MLU ingest — LOCAL FILE mode')
-  console.log(`Mode    : ${doSave ? 'SAVE (upsert dd_reports)' : 'DRY RUN (extract only)'}`)
-  console.log(`File    : ${file}`)
-  console.log(`Metadata: contract=${contractName}  set=${setType}  date=${reportDate}  asset=${asset}\n`)
-
-  const contract = parseDDMLU(path.resolve(file))
-  console.log(`Extracted: well=${contract.header.well}  rig=${contract.header.rig}  reportNo=${contract.header.reportNo}  activities=${contract.activity.length}  flags=${(contract._flags || []).length}`)
-
-  // Second, failure-isolated step: AI-derived tool hours (attached to contract.data).
-  await attachDerivedToolHours(contract, `${contractName}/${setType}/${reportDate}`)
+  const supabase = doSave ? getServerClient() : null
+  const { saved, results, flaggedSheets } = await ingestReports(supabase, reports, { sourceFile: path.basename(file), doSave })
 
   if (!doSave) {
-    console.log('\n----- derived_tool_hours (AI cross-check) -----')
-    console.log(contract.derived_tool_hours ? JSON.stringify(contract.derived_tool_hours, null, 2) : '(none — derivation unavailable)')
-    console.log('\nDRY RUN — not written. Add --save to upsert into dd_reports.')
-    return { emailsFound: 0, reportsSaved: 0, failedItems: [], details: { localFile: true, saved: false } }
+    console.log(`\nDRY RUN — not written. ${results.length} sheet(s) would auto-seed (if new) + upsert; add --save to persist.`)
+    return { emailsFound: 0, reportsSaved: 0, failedItems: [], details: { localFile: true, saved: false, sheets: reports.length } }
   }
-
-  const supabase = getServerClient()
-  const check = await validateContract(supabase, contractName, asset)
-  if (!check.ok) throw new Error(`metadata validation failed — ${check.reason} (not saved)`)
-
-  const saved = await upsertDdmluReport(supabase, { contract, meta, sourceFile: path.basename(file) })
-  console.log(`\n✅ UPSERTED dd_reports row id=${saved.id}`)
-  console.log(`   ${saved.contract_name} / ${saved.set_type} / ${saved.report_date} — well ${saved.well}, rig ${saved.rig}, report_no ${saved.report_no}`)
-  return { emailsFound: 1, reportsSaved: 1, failedItems: [], details: { localFile: true, saved: true, id: saved.id } }
+  console.log(`\n===== SAVED: ${results.length} =====`)
+  for (const r of results) console.log(`  • ${r.label} — ${r.action}`)
+  if (!results.length) console.log('  (none)')
+  if (flaggedSheets.length) {
+    console.log(`\n===== FLAGGED — not seeded in dd_contracts / not saved: ${flaggedSheets.length} =====`)
+    for (const f of flaggedSheets) console.log(`  ! ${f.label} — ${f.reason}`)
+  }
+  return {
+    emailsFound: reports.length,
+    reportsSaved: saved,
+    failedItems: flaggedSheets.map((f) => ({ reason: f.reason })),
+    details: { localFile: true, saved: true, sheets: reports.length, savedCount: saved, flagged: flaggedSheets.length },
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -512,56 +589,49 @@ async function runGmail(args) {
   const needsReview = [...flagged.map((f) => ({ label: truncate(f.subject, 55), reason: f.reason }))]
 
   for (const c of matched) {
-    const label = `${c.contractName} / ${c.setType} / ${c.reportDate}`
+    const label = truncate(c.subject, 55)
 
-    if (processed.has(c.id)) { skippedProcessed.push(`${label} — "${truncate(c.subject, 40)}"`); continue }
-
-    // Pick the .xlsx: prefer one whose filename parses as a DD/MLU filename, else the first.
-    const att = c.xlsx.find((a) => parseDdmluFilename(a.filename)) || c.xlsx[0]
+    if (processed.has(c.id)) { skippedProcessed.push(`"${label}"`); continue }
 
     if (!doSave) {
-      results.push({ label, action: `would INGEST — pick "${att.filename}" + extract + upsert` })
+      // Content-blind preview: show the filename-preferred candidate (the real pick is content-verified on --save).
+      const previews = [...c.xlsx].sort((a, b) => filenameDprScore(b.filename) - filenameDprScore(a.filename))
+      const note = c.xlsx.length > 1 ? `  (of ${c.xlsx.length} xlsx; others: ${previews.slice(1).map((a) => a.filename).join(', ')})` : ''
+      results.push({ label, action: `would INGEST — "${previews[0].filename}" → parse sheets + auto-seed + upsert${note}` })
       continue
     }
 
-    let tmpDir
+    let selected
     try {
-      // Validate the contract BEFORE any download (cheap, fail-safe).
-      const check = await validateContract(supabase, c.contractName, c.asset)
-      if (!check.ok) {
-        needsReview.push({ label, reason: check.reason })
-        itemFailures.push({ rig: c.contractName, date: c.reportDate, message_id: c.id, reason: check.reason })
+      // Multiple .xlsx possible: pick the real daily DPR (date-named sheets) over any plan workbook.
+      selected = await selectDprXlsx(gmail, c.id, c.xlsx)
+      if (!selected || selected.count === 0) {
+        const why = selected ? `no date-named report sheets in any of ${c.xlsx.length} xlsx (likely a plan-only email)` : 'no .xlsx could be downloaded/parsed'
+        needsReview.push({ label, reason: why })
+        itemFailures.push({ rig: label, date: null, message_id: c.id, reason: why })
+        if (selected?.tmpDir) { try { rmSync(selected.tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } }
         continue
       }
+      const att = selected.att
+      const reports = selected.reports
+      if (c.xlsx.length > 1) console.log(`  [ddmlu] ${label}: picked "${att.filename}" (${reports.length} dated sheets) over ${c.xlsx.length - 1} other xlsx`)
 
-      const dl = await gmail.users.messages.attachments.get({ userId: 'me', messageId: c.id, id: att.attachmentId })
-      const buf = Buffer.from(dl.data.data, 'base64url')
+      // Multi-sheet: one dated report per sheet; cell-driven identity + auto-seed + upsert.
+      const { saved, results: perSheet, flaggedSheets } = await ingestReports(supabase, reports, { sourceFile: att.filename, doSave: true })
+      for (const r of perSheet) results.push({ label: `${label} → ${r.label}`, action: r.action })
+      for (const f of flaggedSheets) needsReview.push({ label: `${label} → ${f.label}`, reason: f.reason })
+      for (const s of reports.skipped || []) needsReview.push({ label: `${label} → sheet ${JSON.stringify(s.sheet)}`, reason: s.why })
+      reportsSaved += saved
 
-      tmpDir = mkdtempSync(path.join(tmpdir(), 'ddmlu-'))
-      const tmpFile = path.join(tmpDir, safeName(att.filename))
-      writeFileSync(tmpFile, buf)
-
-      const contract = parseDDMLU(tmpFile)
-      // Second, failure-isolated step: AI-derived tool hours (never blocks the upsert).
-      await attachDerivedToolHours(contract, label)
-      const fromName = parseDdmluFilename(att.filename)
-      const meta = {
-        contractName: c.contractName,
-        setType: c.setType,
-        reportDate: c.reportDate,
-        asset: c.asset,
-        well: fromName?.well || null,
-        rig: fromName?.rig || null,
-      }
-      const saved = await upsertDdmluReport(supabase, { contract, meta, sourceFile: att.filename })
-      results.push({ label, action: `UPSERTED dd_reports id=${saved.id} — well ${saved.well}, rig ${saved.rig}` })
-      reportsSaved++
-      await markProcessed(supabase, c.id, c.reportDate)
+      // Mark the email processed once at least one sheet persisted (upsert is idempotent on
+      // re-send). If nothing saved (e.g. contract not yet seeded), leave it unmarked to retry.
+      if (saved > 0) await markProcessed(supabase, c.id, reports.find((r) => r.header.report_date)?.header.report_date || null)
+      else itemFailures.push({ rig: label, date: null, message_id: c.id, reason: `0 of ${reports.length} sheet(s) saved — see flags (contract likely not seeded)` })
     } catch (e) {
       needsReview.push({ label, reason: truncate(e.message, 100) })
-      itemFailures.push({ rig: c.contractName, date: c.reportDate, message_id: c.id, reason: truncate(e.message, 120) })
+      itemFailures.push({ rig: label, date: null, message_id: c.id, reason: truncate(e.message, 120) })
     } finally {
-      if (tmpDir) { try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } }
+      if (selected?.tmpDir) { try { rmSync(selected.tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } }
     }
   }
 
