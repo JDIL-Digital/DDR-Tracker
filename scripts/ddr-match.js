@@ -53,7 +53,7 @@ export function collectAttachments(payload) {
   const out = []
   ;(function walk(p) {
     if (!p) return
-    if (p.filename && p.body?.attachmentId) out.push({ filename: p.filename, attachmentId: p.body.attachmentId, mimeType: p.mimeType })
+    if (p.filename && p.body?.attachmentId) out.push({ filename: p.filename, attachmentId: p.body.attachmentId, mimeType: p.mimeType, size: p.body.size ?? null })
     if (Array.isArray(p.parts)) p.parts.forEach(walk)
   })(payload)
   return out

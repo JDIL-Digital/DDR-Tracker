@@ -458,44 +458,119 @@ async function listAll(gmail, q) {
 
 // --- Attachment selection: pick the actual daily DPR, not an engineering/plan workbook ------
 // A DD/MLU email can carry several .xlsx: the real daily DPR (sheets named by date) alongside a
-// plan/engineering workbook (WELL PLAN / surveys / per-BHA runs). Filename score prefers "DPR"
-// and penalizes plan markers; the CONTENT (how many date-named report sheets a workbook yields)
-// is the decider, so a mis-named file can never win over one that actually holds daily reports.
+// plan/engineering workbook (WELL PLAN / surveys / per-BHA runs, often multi-MB). We NEVER want
+// to download+parse those giant workbooks (wasteful, and the most likely thing to OOM/ENOSPC on a
+// constrained scheduled container). So: rank candidates best-first (DPR-named + smaller first;
+// plan-named or >1.5 MB pushed last / skipped), then parse ONE AT A TIME and STOP at the first
+// workbook that yields >=1 date-named report sheet — the plan workbook is never fetched.
+const PLAN_NAME_RE = /well\s*plan|\bsurvey|projection|hydraulic|_bha|\bplan\b|\bplot\b|dd[_\s-]*reports?\b/i
+const MAX_DPR_BYTES = 1.5 * 1024 * 1024 // daily DPRs are well under this; plan workbooks blow past it
+const fmtKB = (n) => (n == null ? '?KB' : `${Math.round(Number(n) / 1024)}KB`)
+
 function filenameDprScore(fn) {
   let s = 0
   if (/dpr/i.test(fn)) s += 3 // "DPR" anywhere (e.g. DPR_LNCV, LNMF_DPR); no plan workbook carries it
-  if (/well\s*plan|\bsurvey|projection|hydraulic|_bha|\bplan\b|\bplot\b/i.test(fn)) s -= 4
-  if (/dd[_\s-]*reports?\b/i.test(fn)) s -= 2 // engineering "..._DD_REPORTS_..." workbooks
+  if (PLAN_NAME_RE.test(fn)) s -= 4
   return s
 }
 
-// Download + parse each candidate, return the best { att, reports, tmpDir, tmpFile } (most
-// date-named report sheets; filename score breaks ties). Losers' temp dirs are cleaned up.
-// The caller owns best.tmpDir and must rm it. Returns null if nothing parsed.
+// Order candidates: non-skip before skip; then DPR-named first; then smallest first.
+// `skip` = an obvious plan workbook (by name) or oversized (> MAX_DPR_BYTES).
+function rankDprCandidates(xlsxList) {
+  return xlsxList
+    .map((att) => {
+      const size = Number(att.size) || 0
+      const isPlan = PLAN_NAME_RE.test(att.filename)
+      const tooBig = size > MAX_DPR_BYTES
+      return { att, size, isPlan, tooBig, skip: isPlan || tooBig, dprNamed: /dpr/i.test(att.filename) }
+    })
+    .sort((x, y) =>
+      (x.skip === y.skip ? 0 : x.skip ? 1 : -1) ||
+      (y.dprNamed === x.dprNamed ? 0 : y.dprNamed ? 1 : -1) ||
+      (x.size - y.size))
+}
+
+// Download + parse candidates ONE AT A TIME (best-first), stopping at the first that yields a
+// dated report. Returns { best, errors, tried, skipped }:
+//   best    = { att, reports, tmpDir, tmpFile } | null   (caller owns & must rm best.tmpDir)
+//   errors  = [{ filename, size, error }]   per-candidate download/write/parse failures (REAL message)
+//   tried   = [{ filename, size, reports }] candidates we actually fetched+parsed
+//   skipped = [{ filename, size, why }]     candidates never fetched (plan/oversized, or after a hit)
 async function selectDprXlsx(gmail, messageId, xlsxList) {
-  const ordered = [...xlsxList].sort((a, b) =>
-    filenameDprScore(b.filename) - filenameDprScore(a.filename) ||
-    (/\.xlsx$/i.test(b.filename) ? 1 : 0) - (/\.xlsx$/i.test(a.filename) ? 1 : 0))
+  const ranked = rankDprCandidates(xlsxList)
+  const nonSkip = ranked.filter((c) => !c.skip)
+  // Try real-DPR candidates first; only fall back to skip-worthy ones if NONE are left.
+  const order = nonSkip.length ? [...nonSkip, ...ranked.filter((c) => c.skip)] : ranked
+
   let best = null
-  for (const att of ordered) {
+  const errors = []
+  const tried = []
+  const skipped = []
+  for (const c of order) {
+    const { att } = c
+    // Once we have a hit, don't fetch anything else (this is where the 3 MB plan gets skipped).
+    if (best) { skipped.push({ filename: att.filename, size: c.size, why: 'already have a dated-report workbook' }); continue }
+
     let tmpDir
     try {
       const dl = await gmail.users.messages.attachments.get({ userId: 'me', messageId, id: att.attachmentId })
-      const buf = Buffer.from(dl.data.data, 'base64url')
+      const b64 = dl?.data?.data
+      if (b64 == null) throw new Error('Gmail attachments.get returned no data')
+      let buf = Buffer.from(b64, 'base64url')
       tmpDir = mkdtempSync(path.join(tmpdir(), 'ddmlu-'))
       const tmpFile = path.join(tmpDir, safeName(att.filename))
       writeFileSync(tmpFile, buf)
+      buf = null // release the decoded buffer before parsing / next candidate (never hold several in RAM)
       const reports = parseDDMLU(tmpFile)
-      const cand = { att, reports, tmpDir, tmpFile, count: reports.length, fscore: filenameDprScore(att.filename) }
-      if (!best || cand.count > best.count || (cand.count === best.count && cand.fscore > best.fscore)) {
-        if (best?.tmpDir) { try { rmSync(best.tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } }
-        best = cand
+      tried.push({ filename: att.filename, size: c.size, reports: reports.length })
+      if (reports.length >= 1) {
+        best = { att, reports, tmpDir, tmpFile }
       } else {
-        rmSync(tmpDir, { recursive: true, force: true })
+        rmSync(tmpDir, { recursive: true, force: true }) // 0 dated sheets (e.g. a plan) — discard, keep looking
       }
-    } catch { if (tmpDir) { try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } } }
+    } catch (e) {
+      // Surface the REAL cause (ENOSPC / OOM / timeout / parse error), never swallow it.
+      errors.push({ filename: att.filename, size: c.size, error: e && e.message ? e.message : String(e) })
+      if (tmpDir) { try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } }
+    }
   }
-  return best
+  return { best, errors, tried, skipped }
+}
+
+// ---------------------------------------------------------------------------
+// READ-ONLY diagnostic: run the finder + attachment selection against the live inbox and
+// print, per email, which xlsx were skipped (plan/oversized), which were fetched+parsed, and
+// any real download/parse errors — WITHOUT touching Supabase or saving. For diagnosing the
+// deployed scheduler: `node scripts/ingest-ddmlu.js --debug-select [--days N]`.
+// ---------------------------------------------------------------------------
+async function runDebugSelect(args) {
+  const daysIdx = args.indexOf('--days')
+  const days = daysIdx !== -1 ? parseInt(args[daysIdx + 1], 10) || 7 : 7
+  const query = `newer_than:${days}d has:attachment (filename:xlsx OR filename:xls) (subject:"IADC DPR" OR subject:"DD Report")`
+  console.log('DD/MLU — DEBUG attachment selection (READ-ONLY: Gmail read + local parse; no DB, no save)')
+  console.log(`Query   : ${query}\n`)
+
+  const gmail = getGmailClient()
+  const ids = await listAll(gmail, query)
+  console.log(`Candidates: ${ids.length}\n`)
+  let n = 0
+  for (const id of ids) {
+    let msg
+    try { msg = await getMessageFull(gmail, id) } catch (e) { console.log(`  getMessageFull ${id} FAILED: ${e.message}`); continue }
+    const c = classifyDdmlu(msg.data)
+    if (c.status !== 'matched') { console.log(`(${c.status}) ${truncate(c.subject, 70)} — ${c.reason}`); continue }
+    n++
+    console.log(`[${n}] ${truncate(c.subject, 78)}`)
+    console.log(`    attachments: ${c.xlsx.map((a) => `"${a.filename}" (${fmtKB(a.size)})`).join(', ')}`)
+    const sel = await selectDprXlsx(gmail, c.id, c.xlsx)
+    for (const t of sel.tried) console.log(`    fetched+parsed "${t.filename}" (${fmtKB(t.size)}) -> ${t.reports} dated report(s)`)
+    for (const s of sel.skipped) console.log(`    NOT fetched    "${s.filename}" (${fmtKB(s.size)}) — ${s.why}`)
+    for (const e of sel.errors) console.log(`    ❌ ERROR on    "${e.filename}" (${fmtKB(e.size)}) — ${e.error}`)
+    console.log(sel.best ? `    => PICKED "${sel.best.att.filename}" (${sel.best.reports.length} reports)\n` : `    => NO DPR SELECTED\n`)
+    if (sel.best?.tmpDir) { try { rmSync(sel.best.tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } }
+  }
+  console.log(`Done — ${n} matched email(s) exercised (read-only).`)
+  return { emailsFound: n, reportsSaved: 0, failedItems: [], details: { debugSelect: true } }
 }
 
 // ---------------------------------------------------------------------------
@@ -603,18 +678,25 @@ async function runGmail(args) {
 
     let selected
     try {
-      // Multiple .xlsx possible: pick the real daily DPR (date-named sheets) over any plan workbook.
+      // Multiple .xlsx possible: pick the real daily DPR (date-named sheets) over any plan workbook,
+      // parsing best-first and stopping at the first hit (the giant plan workbook is never fetched).
       selected = await selectDprXlsx(gmail, c.id, c.xlsx)
-      if (!selected || selected.count === 0) {
-        const why = selected ? `no date-named report sheets in any of ${c.xlsx.length} xlsx (likely a plan-only email)` : 'no .xlsx could be downloaded/parsed'
+      if (!selected.best) {
+        // SURFACE the real cause (ENOSPC/OOM/timeout/parse error) rather than a generic line.
+        const errDetail = selected.errors.length
+          ? selected.errors.map((e) => `"${e.filename}" (${fmtKB(e.size)}): ${e.error}`).join(' | ')
+          : `${selected.tried.length} xlsx parsed but none had date-named report sheets (${selected.tried.map((t) => `"${t.filename}"=${t.reports}`).join(', ')}) — likely a plan-only email`
+        const why = selected.errors.length ? `DPR download/parse FAILED — ${errDetail}` : errDetail
         needsReview.push({ label, reason: why })
-        itemFailures.push({ rig: label, date: null, message_id: c.id, reason: why })
-        if (selected?.tmpDir) { try { rmSync(selected.tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } }
+        itemFailures.push({ rig: label, date: null, message_id: c.id, reason: truncate(why, 220) })
+        if (selected.best?.tmpDir) { try { rmSync(selected.best.tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } }
         continue
       }
-      const att = selected.att
-      const reports = selected.reports
-      if (c.xlsx.length > 1) console.log(`  [ddmlu] ${label}: picked "${att.filename}" (${reports.length} dated sheets) over ${c.xlsx.length - 1} other xlsx`)
+      // Any per-candidate errors we recovered from (tried one, it failed, a later one worked) still get logged.
+      for (const e of selected.errors) needsReview.push({ label: `${label} → "${e.filename}"`, reason: `candidate error (recovered): ${e.error}` })
+      const att = selected.best.att
+      const reports = selected.best.reports
+      if (c.xlsx.length > 1) console.log(`  [ddmlu] ${label}: picked "${att.filename}" (${reports.length} dated sheets); skipped ${selected.skipped.map((s) => `"${s.filename}"`).join(', ') || 'none'}`)
 
       // Multi-sheet: one dated report per sheet; cell-driven identity + auto-seed + upsert.
       const { saved, results: perSheet, flaggedSheets } = await ingestReports(supabase, reports, { sourceFile: att.filename, doSave: true })
@@ -631,7 +713,7 @@ async function runGmail(args) {
       needsReview.push({ label, reason: truncate(e.message, 100) })
       itemFailures.push({ rig: label, date: null, message_id: c.id, reason: truncate(e.message, 120) })
     } finally {
-      if (selected?.tmpDir) { try { rmSync(selected.tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } }
+      if (selected?.best?.tmpDir) { try { rmSync(selected.best.tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } }
     }
   }
 
@@ -724,7 +806,10 @@ async function runBackfillDerived(args) {
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const args = process.argv.slice(2)
   const doSave = args.includes('--save')
-  if (args.includes('--backfill-derived')) {
+  if (args.includes('--debug-select')) {
+    // READ-ONLY attachment-selection diagnostic — no DB, no save, no run_log.
+    runDebugSelect(args).catch((err) => { console.error('\nERROR:', err.message); process.exitCode = 1 })
+  } else if (args.includes('--backfill-derived')) {
     // Manual maintenance op — no run_log heartbeat.
     runBackfillDerived(args).catch((err) => { console.error('\nERROR:', err.message); process.exitCode = 1 })
   } else if (args.includes('--file')) {
