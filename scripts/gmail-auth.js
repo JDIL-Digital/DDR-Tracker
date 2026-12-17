@@ -86,22 +86,56 @@ export function getGmailClient() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-// Fetch ONE message (format:full) with retry + exponential backoff. Treats BOTH
-// a thrown error AND a degraded/empty response (no payload) as retryable — the
-// simulated inbox intermittently returns payload-less responses under bulk
-// sequential scans, which silently produced "0 matched". Throws after all tries
-// so the caller can COUNT the failure (never silently drop a message).
-export async function getMessageFull(gmail, id, tries = 3) {
+// Is this error a Gmail rate-limit or a transient (5xx) one worth retrying?
+// Covers HTTP 429, reason rateLimitExceeded / userRateLimitExceeded, 5xx /
+// backendError / internalError, and a caller-set `err.retryable` flag. A real
+// error (401 / 403-notRate / 404 / malformed request) returns false — never retried.
+export function isGmailRetryable(err) {
+  if (!err) return false
+  if (err.retryable === true) return true
+  const status = Number(err.code ?? err.status ?? err.response?.status)
+  if (status === 429) return true
+  if (status >= 500 && status <= 599) return true
+  const reasons = [
+    ...(Array.isArray(err.errors) ? err.errors : []),
+    ...(Array.isArray(err.response?.data?.error?.errors) ? err.response.data.error.errors : []),
+  ].map((e) => String(e?.reason || ''))
+  if (reasons.some((r) => /rateLimitExceeded|userRateLimitExceeded|backendError|internalError/i.test(r))) return true
+  const msg = String(err.message || '')
+  if (/rate limit|quota exceeded|user rate limit|units per minute|too many requests|\b429\b/i.test(msg)) return true
+  return false
+}
+
+// Run a Gmail API call with EXPONENTIAL BACKOFF + FULL JITTER, retrying ONLY
+// rate-limit / transient errors (per isGmailRetryable). Full jitter: each wait is
+// random(0, min(cap, base * 2^attempt)). After maxAttempts (or on a non-retryable
+// error) it rethrows the REAL error so the caller can surface it. Shared by the
+// ddmlu / dmr / ddr pipelines so all three ride out the per-minute quota.
+export async function withGmailRetry(fn, { base = 1000, cap = 32000, maxAttempts = 6, label = 'gmail' } = {}) {
   let lastErr
-  for (let attempt = 1; attempt <= tries; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const msg = await gmail.users.messages.get({ userId: 'me', id, format: 'full' })
-      if (!msg?.data?.payload) throw new Error('empty/degraded response (no payload)')
-      return msg
+      return await fn()
     } catch (e) {
       lastErr = e
-      if (attempt < tries) await sleep(250 * 2 ** attempt) // 500ms, 1s
+      if (!isGmailRetryable(e) || attempt === maxAttempts - 1) throw e
+      const wait = Math.floor(Math.random() * Math.min(cap, base * 2 ** attempt)) // full jitter
+      console.warn(`[gmail-retry] ${label}: rate-limited/transient (attempt ${attempt + 1}/${maxAttempts}), backing off ${wait}ms — ${String(e.message || e).slice(0, 120)}`)
+      await sleep(wait)
     }
   }
-  throw new Error(`messages.get(${id}) failed after ${tries} tries: ${lastErr?.message || lastErr}`)
+  throw lastErr
+}
+
+// Fetch ONE message (format:full) via withGmailRetry. Treats BOTH a rate-limit/5xx
+// error AND a degraded/empty response (no payload) as retryable — the simulated
+// inbox intermittently returns payload-less responses under bulk sequential scans,
+// which silently produced "0 matched". Rethrows the real error after all attempts
+// so the caller can COUNT the failure (never silently drop a message).
+export async function getMessageFull(gmail, id) {
+  return withGmailRetry(async () => {
+    const msg = await gmail.users.messages.get({ userId: 'me', id, format: 'full' })
+    if (!msg?.data?.payload) { const e = new Error('empty/degraded response (no payload)'); e.retryable = true; throw e }
+    return msg
+  }, { label: `messages.get(${id})` })
 }
