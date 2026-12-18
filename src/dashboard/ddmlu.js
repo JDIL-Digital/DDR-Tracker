@@ -38,10 +38,74 @@ function requireClient() {
   return supabase
 }
 
-// Sets are a fixed pair (there is no sets table). Kept synchronous so the selector
-// can render it without an async round-trip.
+// ---------------------------------------------------------------------------
+// FIXED taxonomies (standardized from 2026-12-18). The selectors render these
+// directly — no DB round-trip — and filter reports by the stored
+// asset / data.header.contract_type / set_type (= set_label).
+// ---------------------------------------------------------------------------
+export const ASSET_OPTIONS = ['AHMD', 'MHSN', 'CMBY', 'ANK', 'KKL-AGR', 'TRP', 'BKR', 'DIL', 'OIL INDIA', 'AGR', 'SIL']
+export const CONTRACT_OPTIONS = ['GEM', 'GEM-C', 'VDA', 'VDA-C']
+// Set 1..5 × Main/Split = 10 fixed labels (the stored set_type / set_label).
+export const SET_OPTIONS = [1, 2, 3, 4, 5].flatMap((n) => ['Main', 'Split'].map((v) => `Set ${n} ${v}`))
+
+// Legacy helper kept for compatibility (old cascade selector); unused by the new view.
 const DDMLU_SETS = ['Main Set', 'Split Set']
 export function getDDMLUSets() { return [...DDMLU_SETS] }
+
+// Merge a dd_reports row (columns + data jsonb) into the loader's report shape: the
+// authoritative columns win over whatever is embedded in the jsonb. Shared by the
+// single-report loader and the filtered-list loader.
+function mergeReportRow(row) {
+  if (!row || !row.data) return null
+  const report = row.data
+  report.header = {
+    ...report.header,
+    asset: row.asset,
+    well: row.well,
+    rig: row.rig,
+    field: row.field,
+    jobNo: row.job_no,
+    client: row.client,
+    reportNo: row.report_no,
+    report_date: row.report_date,
+    contractName: row.contract_name,
+    setType: row.set_type,
+    contract_type: row.data?.header?.contract_type ?? null,
+    set_label: row.data?.header?.set_label ?? row.set_type,
+  }
+  return report
+}
+
+// Load ALL reports matching Asset + Contract-type + Set-label within a date range
+// (inclusive), across rigs/wells — the new DD/MLU filtered view. Each item carries the
+// row identity (contract_name/set_type/date → a stable `id`), the quick-list columns
+// (rig/well/date/report_no), and the full merged report for the detail tabs. Newest first.
+// Any filter left falsy is simply not applied.
+export async function loadDDMLUReportsByFilters({ asset, contractType, setLabel, fromDate, toDate }) {
+  const sb = requireClient()
+  let q = sb
+    .from('dd_reports')
+    .select('contract_name, set_type, report_date, asset, well, rig, field, job_no, client, report_no, data')
+    .order('report_date', { ascending: false })
+  if (asset) q = q.eq('asset', asset)
+  if (contractType) q = q.eq('data->header->>contract_type', contractType)
+  if (setLabel) q = q.eq('set_type', setLabel)
+  if (fromDate) q = q.gte('report_date', fromDate)
+  if (toDate) q = q.lte('report_date', toDate)
+  const { data, error } = await q
+  if (error) throw new Error(error.message)
+  return (data || []).map((row) => ({
+    id: `${row.contract_name}|${row.set_type}|${row.report_date}`,
+    contract_name: row.contract_name,
+    set_type: row.set_type,
+    report_date: row.report_date,
+    asset: row.asset,
+    well: row.well,
+    rig: row.rig,
+    report_no: row.report_no,
+    report: mergeReportRow(row),
+  }))
+}
 
 // Distinct assets that have at least one contract, ordered. (dd_contracts only holds
 // assets with active contracts, so assets with none simply don't appear.)
