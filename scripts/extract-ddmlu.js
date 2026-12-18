@@ -33,9 +33,10 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import XLSX from 'xlsx'
+import { ASSETS, classify } from './ddmlu-taxonomy.js'
 
-const ASSETS = ['AHMD', 'MHSN', 'CMBY', 'ANK', 'RJY', 'KRK', 'TRP', 'AGR', 'BKR', 'DIL', 'OIL INDIA']
-// Job#/area spelling variants -> canonical asset code.
+// Job#/area spelling variants -> canonical asset code (for the older cell-derived path;
+// the standardized subject carries the asset directly). ASSETS is the shared taxonomy list.
 const ASSET_ALIAS = { MSHN: 'MHSN' }
 const AREA_ASSET = {
   SOBHASAN: 'MHSN', LINCH: 'MHSN', LANWA: 'MHSN', MEHSANA: 'MHSN',
@@ -186,7 +187,12 @@ function parseSheet(ws, meta) {
   const contractNumberRaw = cellContaining(ws, /contract\s*n[o.]/i)
   const contractRaw = cleanContractRaw(contractNumberRaw)
 
-  const asset = assetFromJobNo(jobNo) || assetFromArea(fieldArea)
+  const rawAsset = assetFromJobNo(jobNo) || assetFromArea(fieldArea)
+  // CLASSIFICATION (cell-derived, best-effort — the standardized subject overrides this on
+  // the Gmail path). asset normalized to the 11-asset taxonomy; contract_type from the
+  // contract cell token (+ the ANK/KKL-AGR overrides); set_number/variant/label from the set cell.
+  const cls = classify({ asset: rawAsset, contractToken: contractRaw || contractNumberRaw, setRaw })
+  const asset = cls.asset
   const contractName = asset && rig ? `${asset}_${rig}` : null
 
   const cycleRaw = str(ws, revB ? 'I4' : 'C3') || cellContaining(ws, /report\s*cycle\s*from/i)
@@ -198,6 +204,12 @@ function parseSheet(ws, meta) {
     contractName, // keyed on asset_rig (the dd_reports / dd_contracts key)
     contractRaw, // the raw ONGC contract string from the sheet
     contractNumberRaw,
+    // classification taxonomy (cell-derived; source marks where it came from)
+    contract_type: cls.contract_type,
+    set_number: cls.set_number,
+    set_variant: cls.set_variant,
+    set_label: cls.set_label,
+    classification_source: 'cells',
     setType, setRaw,
     reportNo, reportCycleFrom, reportCycleTo,
     report_date: reportDate,

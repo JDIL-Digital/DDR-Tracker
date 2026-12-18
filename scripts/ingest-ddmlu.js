@@ -45,13 +45,11 @@ import { getGmailClient, getMessageFull, withGmailRetry } from './gmail-auth.js'
 import { getServerClient } from './supabase-server.js'
 import { collectAttachments, headerValue, stripReplyPrefix } from './ddr-match.js'
 import { parseDDMLU } from './extract-ddmlu.js'
+import { ASSETS, classify, parseDdmluSubjectTaxonomy } from './ddmlu-taxonomy.js'
 // Reuse the rig extractor's env loader + tolerant inner-quote JSON repair so a stray
 // inch-mark " inside an AI reason string can't break the derived-hours parse.
 import { loadEnvLocal, repairInnerQuotes } from './extract-ddr.js'
 import { runWithLogging } from './lib/run-logger.js'
-
-// The 11 assets (asset prefix of a contract name must be one of these).
-const ASSETS = ['AHMD', 'MHSN', 'CMBY', 'ANK', 'RJY', 'KRK', 'TRP', 'AGR', 'BKR', 'DIL', 'OIL INDIA']
 
 const safeName = (n) => String(n || 'file.xlsx').replace(/[^a-zA-Z0-9._-]/g, '_')
 function truncate(s, n) { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s }
@@ -323,8 +321,11 @@ async function upsertDdmluReport(supabase, { report, sourceFile }) {
   // parser flags + sheet provenance go in raw_extract.
   const { _flags, _sheet, ...cleanContract } = report
   const row = {
+    // set_type is keyed on the taxonomy set_label ("Set 3 Main") when classified, so the
+    // dashboard Set filter and the (contract_name, set_type, date) uniqueness both use it;
+    // falls back to the legacy cell set only for older/unclassified workbooks.
     contract_name: h.contractName,
-    set_type: h.setType,
+    set_type: h.set_label || h.setType,
     report_date: h.report_date,
     asset: h.asset,
     report_no: h.reportNo != null ? String(h.reportNo) : null,
@@ -375,6 +376,26 @@ async function ensureContract(supabase, asset, contractName) {
     .upsert({ asset, contract_name: contractName }, { onConflict: 'contract_name', ignoreDuplicates: true })
   if (insErr) throw new Error(`dd_contracts auto-seed failed: ${insErr.message}`)
   return { ok: true, asset, seeded: true }
+}
+
+// Apply the AUTHORITATIVE standardized-subject classification to every sheet-report of a
+// workbook (the subject carries asset/contract/set for the whole file; each sheet keeps its
+// own well/rig/date/report_no). Older/non-standard subjects don't parse → reports keep their
+// cell-derived classification. Returns the parsed subject taxonomy, or null.
+function applySubjectClassification(reports, subject) {
+  const sub = parseDdmluSubjectTaxonomy(subject)
+  if (!sub || !sub.asset) return null
+  for (const report of reports) {
+    const h = report.header
+    h.asset = sub.asset
+    h.contract_type = sub.contract_type
+    h.set_number = sub.set_number
+    h.set_variant = sub.set_variant
+    h.set_label = sub.set_label
+    h.classification_source = 'subject'
+    h.contractName = h.asset && h.rig ? `${h.asset}_${h.rig}` : h.contractName
+  }
+  return sub
 }
 
 // ---------------------------------------------------------------------------
@@ -702,6 +723,11 @@ async function runGmail(args) {
       const reports = selected.best.reports
       if (c.xlsx.length > 1) console.log(`  [ddmlu] ${label}: picked "${att.filename}" (${reports.length} dated sheets); skipped ${selected.skipped.map((s) => `"${s.filename}"`).join(', ') || 'none'}`)
 
+      // AUTHORITATIVE: override every sheet's classification from the standardized subject
+      // (asset/contract/set), when it parses; else the cell-derived classification stands.
+      const sub = applySubjectClassification(reports, c.subject)
+      if (sub) console.log(`  [ddmlu] ${label}: subject classification → asset ${sub.asset}, ${sub.contract_type}, ${sub.set_label}`)
+
       // Multi-sheet: one dated report per sheet; cell-driven identity + auto-seed + upsert.
       const { saved, results: perSheet, flaggedSheets } = await ingestReports(supabase, reports, { sourceFile: att.filename, doSave: true })
       for (const r of perSheet) results.push({ label: `${label} → ${r.label}`, action: r.action })
@@ -805,6 +831,56 @@ async function runBackfillDerived(args) {
 }
 
 // ---------------------------------------------------------------------------
+// BACKFILL: re-classify existing dd_reports from their STORED data (cell-derived asset /
+// contract / set) into the fixed taxonomy — writes data.header.{asset, contract_type,
+// set_number, set_variant, set_label, classification_source:'backfill'} and realigns the
+// set_type column to the set_label. Idempotent. Dry-run unless --save. Optional filters:
+// --contract <name>, --from <ISO>, --to <ISO>.  (Do not run until the crews' format is live.)
+// ---------------------------------------------------------------------------
+async function runBackfillClassify(args) {
+  const val = (flag) => { const i = args.indexOf(flag); return i !== -1 ? args[i + 1] : null }
+  const contractFilter = val('--contract'), fromDate = val('--from'), toDate = val('--to')
+  const doSave = args.includes('--save')
+
+  console.log('DD/MLU — BACKFILL classification (asset / contract_type / set taxonomy)')
+  console.log(`Mode    : ${doSave ? 'SAVE (update data + set_type)' : 'DRY RUN (classify + report only)'}`)
+  console.log(`Filter  : ${[contractFilter && `contract=${contractFilter}`, fromDate && `from=${fromDate}`, toDate && `to=${toDate}`].filter(Boolean).join('  ') || '(all rows)'}\n`)
+
+  const supabase = getServerClient()
+  let q = supabase.from('dd_reports').select('id, contract_name, set_type, report_date, asset, data').order('report_date', { ascending: true })
+  if (contractFilter) q = q.eq('contract_name', contractFilter)
+  if (fromDate) q = q.gte('report_date', fromDate)
+  if (toDate) q = q.lte('report_date', toDate)
+  const { data: rows, error } = await q
+  if (error) throw new Error(`load dd_reports failed: ${error.message}`)
+
+  let updated = 0, unchanged = 0
+  const failures = []
+  for (const row of rows || []) {
+    const label = `${row.contract_name}/${row.set_type}/${row.report_date}`
+    const h = row.data?.header || {}
+    // Re-derive from stored cell values (no subject stored on the row).
+    const cls = classify({
+      asset: h.asset || row.asset,
+      contractToken: h.contractRaw || h.contractNumberRaw || row.contract_name,
+      setRaw: h.setRaw || h.set_label || row.set_type,
+    })
+    const newSetType = cls.set_label || row.set_type
+    const summary = `asset ${cls.asset ?? '—'}, ${cls.contract_type ?? '—'}, ${cls.set_label ?? '—'}`
+    if (!doSave) { updated++; console.log(`  • ${label} — would set ${summary}${newSetType !== row.set_type ? `  (set_type → "${newSetType}")` : ''}`); continue }
+    const newData = { ...row.data, header: { ...h, asset: cls.asset || h.asset, contract_type: cls.contract_type, set_number: cls.set_number, set_variant: cls.set_variant, set_label: cls.set_label, classification_source: 'backfill' } }
+    const patch = { data: newData, set_type: newSetType }
+    if (cls.asset) patch.asset = cls.asset
+    const { error: upErr } = await supabase.from('dd_reports').update(patch).eq('id', row.id)
+    if (upErr) { failures.push({ rig: label, reason: upErr.message }); console.warn(`  ! ${label} — update failed: ${truncate(upErr.message, 90)}`); continue }
+    updated++; console.log(`  ✅ ${label} — ${summary}`)
+  }
+  console.log(`\n${doSave ? 'Updated' : 'Would update'}: ${updated}  |  Unchanged: ${unchanged}  |  Failed: ${failures.length}`)
+  console.log(doSave ? 'BACKFILL complete.' : 'DRY RUN — nothing written. Add --save to persist.')
+  return { emailsFound: rows?.length || 0, reportsSaved: doSave ? updated : 0, failedItems: failures, details: { backfillClassify: true, updated, failed: failures.length } }
+}
+
+// ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
@@ -816,6 +892,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   } else if (args.includes('--backfill-derived')) {
     // Manual maintenance op — no run_log heartbeat.
     runBackfillDerived(args).catch((err) => { console.error('\nERROR:', err.message); process.exitCode = 1 })
+  } else if (args.includes('--backfill-classify')) {
+    // Manual maintenance op — no run_log heartbeat.
+    runBackfillClassify(args).catch((err) => { console.error('\nERROR:', err.message); process.exitCode = 1 })
   } else if (args.includes('--file')) {
     // Local manual test — no run_log heartbeat (that's for scheduled Gmail runs).
     runLocalFile(args).catch((err) => { console.error('\nERROR:', err.message); process.exitCode = 1 })
