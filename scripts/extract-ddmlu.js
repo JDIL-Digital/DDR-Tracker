@@ -209,7 +209,7 @@ function parseSheet(ws, meta) {
     set_number: cls.set_number,
     set_variant: cls.set_variant,
     set_label: cls.set_label,
-    classification_source: 'cells',
+    classification_source: cls.set_defaulted ? 'cells+default-set' : 'cells',
     setType, setRaw,
     reportNo, reportCycleFrom, reportCycleTo,
     report_date: reportDate,

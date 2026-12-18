@@ -19,9 +19,10 @@ export const SET_VARIANTS = ['Main', 'Split']
 // 10 fixed set labels: Set 1..5 × Main/Split.
 export const SET_LABELS = [1, 2, 3, 4, 5].flatMap((n) => SET_VARIANTS.map((v) => `Set ${n} ${v}`))
 
-// Asset spelling variants -> canonical.
+// Asset spelling variants -> canonical. Crews write "KKL" for the KKL-AGR asset (which the
+// contractType() override then maps to VDA-C).
 const ASSET_ALIAS = {
-  MSHN: 'MHSN', KKLAGR: 'KKL-AGR', 'KKL AGR': 'KKL-AGR', 'KKL_AGR': 'KKL-AGR',
+  MSHN: 'MHSN', KKL: 'KKL-AGR', KKLAGR: 'KKL-AGR', 'KKL AGR': 'KKL-AGR', 'KKL_AGR': 'KKL-AGR',
   OILINDIA: 'OIL INDIA', 'OIL-INDIA': 'OIL INDIA', 'OIL_INDIA': 'OIL INDIA',
 }
 
@@ -52,23 +53,31 @@ export function contractType(token, asset) {
   return null
 }
 
-// "SET-3 MAIN" / "Set 3 Split" / "3 Main" -> { set_number (1..5), set_variant, set_label }.
+// "SET-3 MAIN" / "Set 3 Split" / "3 Main" / "REGULAR MAIN SET" / "MAIN"
+// -> { set_number (1..5), set_variant, set_label, set_defaulted }.
+// Crews don't always write a number or a variant. When the field has ANY text we still emit a
+// valid label: variant defaults to Main, number defaults to 1, and set_defaulted flags that we
+// filled in a missing piece (callers surface that in classification_source). A truly empty
+// field stays null — we never fabricate a set for a report that named none.
 export function parseSet(raw) {
-  if (!raw) return { set_number: null, set_variant: null, set_label: null }
-  const s = String(raw).toUpperCase()
-  const num = (s.match(/(?:SET[\s_-]*)?0*([1-5])\b/) || [])[1]
-  const set_variant = /SPLIT/.test(s) ? 'Split' : /MAIN/.test(s) ? 'Main' : null
-  const set_number = num ? Number(num) : null
-  const set_label = set_number && set_variant ? `Set ${set_number} ${set_variant}` : null
-  return { set_number, set_variant, set_label }
+  const s = String(raw || '').trim().toUpperCase()
+  if (!s) return { set_number: null, set_variant: null, set_label: null, set_defaulted: false }
+  const numMatch = s.match(/(?:SET[\s_-]*)?0*([1-5])\b/)
+  const hasNum = !!numMatch
+  const hasVariant = /SPLIT/.test(s) || /MAIN/.test(s)
+  const set_variant = /SPLIT/.test(s) ? 'Split' : 'Main' // default Main when no variant token
+  const set_number = hasNum ? Number(numMatch[1]) : 1 // default Set 1 when no 1-5 digit
+  const set_defaulted = !hasNum || !hasVariant
+  return { set_number, set_variant, set_label: `Set ${set_number} ${set_variant}`, set_defaulted }
 }
 
 // Build the classification block from loosely-typed inputs (subject OR cell-derived).
-// Returns { asset, contract_type, set_number, set_variant, set_label } (null where unknown).
+// Returns { asset, contract_type, set_number, set_variant, set_label, set_defaulted }
+// (null where unknown; set_defaulted true when the set number/variant was filled in).
 export function classify({ asset, contractToken, setRaw }) {
   const a = normalizeAsset(asset)
-  const { set_number, set_variant, set_label } = parseSet(setRaw)
-  return { asset: a, contract_type: contractType(contractToken, a), set_number, set_variant, set_label }
+  const set = parseSet(setRaw)
+  return { asset: a, contract_type: contractType(contractToken, a), set_number: set.set_number, set_variant: set.set_variant, set_label: set.set_label, set_defaulted: set.set_defaulted }
 }
 
 // DD/MM/YYYY -> ISO (day-first), or null.
@@ -84,7 +93,9 @@ function dmyToISO(s) {
 // report_date, asset, contract_type, set_number, set_variant, set_label } or null if the
 // shape doesn't match (older/non-standard subjects → caller uses the cell-derived path).
 export function parseDdmluSubjectTaxonomy(subject) {
-  const parts = String(subject || '').split('_').map((p) => p.trim()).filter((p) => p !== '')
+  // Strip trailing/leading spaces AND stray punctuation per field — crews sometimes end the
+  // subject with "." (e.g. "..._17/12/2026."), which otherwise breaks the date match -> NULL.
+  const parts = String(subject || '').split('_').map((p) => p.trim().replace(/^[.\s]+|[.\s]+$/g, '')).filter((p) => p !== '')
   if (parts.length < 6) return null
   const dprIdx = parts.findIndex((p) => /^dpr$/i.test(p))
   if (dprIdx < 3) return null // need asset, contract, set before DPR

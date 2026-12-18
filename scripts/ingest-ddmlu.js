@@ -290,7 +290,20 @@ export function parseDdmluFilename(filename) {
 }
 
 // DD/MLU subject anchors (real subjects vary; identity now comes from the CELLS, not here).
-const DDMLU_SUBJECT_ANCHOR = /\bIADC\s*DPR\b|\bDD\s*Report\b|\bSDMM\s*\/?\s*MWD\b|\bDD\s*\/\s*MLU\b/i
+// Boundaries are start/end OR _ \s - & : — NOT \b: "_" is a regex word char, so \b never
+// fires on the standardized underscore-delimited "..._DPR_DD Report_..." subjects (which is
+// exactly why today's reports were silently excluded). Accepts IADC DPR, bare DPR, DD REPORT,
+// SDMM-MWD, DD/MLU. A leading boundary char before DPR means "MDPR"/"EDPR" (drilling) do NOT match.
+// Bare DPR must touch an underscore (_DPR or DPR_) — the standardized format is always
+// "..._DPR_..." — so space-only "HSE DPR DATED" (a different daily report) is NOT a match,
+// while "MDPR"/"EDPR" (drilling, no underscore before DPR) stay out too.
+const DDMLU_SUBJECT_ANCHOR = /(?:^|[_\s&:-])(?:IADC\s*DPR|DD\s*REPORT|SDMM\s*\/?\s*MWD|DD\s*\/\s*MLU)(?:[_\s&:.-]|$)|_DPR|DPR_/i
+
+// Gmail PREFILTER: every recent xls/xlsx-attachment email; DD/MLU filtering happens in CODE
+// via DDMLU_SUBJECT_ANCHOR. The subject can't be a server-side filter — Gmail's subject
+// phrase-match does NOT fire on the underscore-delimited "..._DPR_DD Report_..." format, so a
+// subject:"DD Report" filter silently drops today's reports (proven: it returned 1 of 8).
+const ddmluGmailQuery = (days) => `newer_than:${days}d has:attachment (filename:xlsx OR filename:xls)`
 
 // Classify a Gmail message as a DD/MLU report by a LOOSE anchor: a DD/MLU subject anchor
 // + an .xls/.xlsx attachment. Identity (contract/set/date/asset/well/rig) is read from the
@@ -392,7 +405,7 @@ function applySubjectClassification(reports, subject) {
     h.set_number = sub.set_number
     h.set_variant = sub.set_variant
     h.set_label = sub.set_label
-    h.classification_source = 'subject'
+    h.classification_source = sub.set_defaulted ? 'subject+default-set' : 'subject'
     h.contractName = h.asset && h.rig ? `${h.asset}_${h.rig}` : h.contractName
   }
   return sub
@@ -571,7 +584,7 @@ async function selectDprXlsx(gmail, messageId, xlsxList) {
 async function runDebugSelect(args) {
   const daysIdx = args.indexOf('--days')
   const days = daysIdx !== -1 ? parseInt(args[daysIdx + 1], 10) || 7 : 7
-  const query = `newer_than:${days}d has:attachment (filename:xlsx OR filename:xls) (subject:"IADC DPR" OR subject:"DD Report")`
+  const query = ddmluGmailQuery(days)
   console.log('DD/MLU — DEBUG attachment selection (READ-ONLY: Gmail read + local parse; no DB, no save)')
   console.log(`Query   : ${query}\n`)
 
@@ -650,7 +663,7 @@ async function runGmail(args) {
   const doSave = args.includes('--save')
   const daysIdx = args.indexOf('--days')
   const days = daysIdx !== -1 ? parseInt(args[daysIdx + 1], 10) || 7 : 7
-  const query = `newer_than:${days}d has:attachment (filename:xlsx OR filename:xls) (subject:"IADC DPR" OR subject:"DD Report")`
+  const query = ddmluGmailQuery(days)
 
   console.log('DD/MLU auto-ingest')
   console.log(`Mode    : ${doSave ? 'SAVE (extract + upsert dd_reports)' : 'DRY RUN (report only)'}`)
@@ -868,7 +881,7 @@ async function runBackfillClassify(args) {
     const newSetType = cls.set_label || row.set_type
     const summary = `asset ${cls.asset ?? '—'}, ${cls.contract_type ?? '—'}, ${cls.set_label ?? '—'}`
     if (!doSave) { updated++; console.log(`  • ${label} — would set ${summary}${newSetType !== row.set_type ? `  (set_type → "${newSetType}")` : ''}`); continue }
-    const newData = { ...row.data, header: { ...h, asset: cls.asset || h.asset, contract_type: cls.contract_type, set_number: cls.set_number, set_variant: cls.set_variant, set_label: cls.set_label, classification_source: 'backfill' } }
+    const newData = { ...row.data, header: { ...h, asset: cls.asset || h.asset, contract_type: cls.contract_type, set_number: cls.set_number, set_variant: cls.set_variant, set_label: cls.set_label, classification_source: cls.set_defaulted ? 'backfill+default-set' : 'backfill' } }
     const patch = { data: newData, set_type: newSetType }
     if (cls.asset) patch.asset = cls.asset
     const { error: upErr } = await supabase.from('dd_reports').update(patch).eq('id', row.id)
