@@ -92,20 +92,42 @@ function dmyToISO(s) {
 // Parse the standardized subject. Returns { asset_raw, contract_raw, set_raw, well, rig,
 // report_date, asset, contract_type, set_number, set_variant, set_label } or null if the
 // shape doesn't match (older/non-standard subjects → caller uses the cell-derived path).
+// The ANCHOR segment(s) that separate the ASSET_CONTRACT_SET prefix from the WELL_RIG_DATE
+// tail. Crews use different combinations: "_DPR_DD Report_", "_DPR_" only, or "_DD REPORT_"
+// only (no DPR). We anchor on whichever appears and skip any run of them.
+const ANCHOR_TOKEN = /^(?:dpr|iadc\s*dpr|dd\s*report)$/i
+
 export function parseDdmluSubjectTaxonomy(subject) {
   // Strip trailing/leading spaces AND stray punctuation per field — crews sometimes end the
   // subject with "." (e.g. "..._17/12/2026."), which otherwise breaks the date match -> NULL.
   const parts = String(subject || '').split('_').map((p) => p.trim().replace(/^[.\s]+|[.\s]+$/g, '')).filter((p) => p !== '')
-  if (parts.length < 6) return null
-  const dprIdx = parts.findIndex((p) => /^dpr$/i.test(p))
-  if (dprIdx < 3) return null // need asset, contract, set before DPR
-  const dateIdx = parts.findIndex((p, i) => i > dprIdx && /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(p))
-  if (dateIdx === -1 || dateIdx <= dprIdx + 1) return null // need well (+ rig) before the date
+  if (parts.length < 5) return null // asset, contract, set, >=1 anchor, date (well/rig optional)
+  const anchorStart = parts.findIndex((p) => ANCHOR_TOKEN.test(p))
+  if (anchorStart < 3) return null // need asset, contract, set before the anchor
+  // Skip a run of anchor tokens ("DPR", then an optional "DD Report") to reach the well.
+  let wellIdx = anchorStart
+  while (wellIdx < parts.length && ANCHOR_TOKEN.test(parts[wellIdx])) wellIdx++
+  const dateIdx = parts.findIndex((p, i) => i >= wellIdx && /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(p))
+  if (dateIdx === -1) return null
   const asset_raw = parts[0]
   const contract_raw = parts[1]
-  const set_raw = parts.slice(2, dprIdx).join(' ')
-  const well = parts[dprIdx + 1]
-  const rig = parts.slice(dprIdx + 2, dateIdx).join('_') || null
+  const set_raw = parts.slice(2, anchorStart).join(' ')
+  const well = wellIdx < dateIdx ? parts[wellIdx] : null
+  const rig = wellIdx < dateIdx ? parts.slice(wellIdx + 1, dateIdx).join('_') || null : null
   const report_date = dmyToISO(parts[dateIdx])
   return { asset_raw, contract_raw, set_raw, well, rig, report_date, ...classify({ asset: asset_raw, contractToken: contract_raw, setRaw: set_raw }) }
+}
+
+// Is a subject CONFORMING — does it yield a valid asset (∈ ASSETS) + valid contract_type
+// (∈ CONTRACT_TYPES) + a parseable set (set_label)? Non-conforming subjects (e.g.
+// "KRK_CAUVERY_..." — KRK isn't an asset, CAUVERY isn't a contract) are not ours to ingest
+// and the caller EXCLUDES them silently. Returns { conforming, missing:[...], taxonomy }.
+export function subjectConformance(subject) {
+  const t = parseDdmluSubjectTaxonomy(subject)
+  if (!t) return { conforming: false, missing: ['asset', 'contract_type', 'set'], taxonomy: null }
+  const missing = []
+  if (!t.asset) missing.push('asset')
+  if (!t.contract_type) missing.push('contract_type')
+  if (!t.set_label) missing.push('set')
+  return { conforming: missing.length === 0, missing, taxonomy: t }
 }
