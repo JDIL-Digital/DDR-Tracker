@@ -45,7 +45,7 @@ import { getGmailClient, getMessageFull, withGmailRetry } from './gmail-auth.js'
 import { getServerClient } from './supabase-server.js'
 import { collectAttachments, headerValue, stripReplyPrefix } from './ddr-match.js'
 import { parseDDMLU } from './extract-ddmlu.js'
-import { ASSETS, classify, parseDdmluSubjectTaxonomy } from './ddmlu-taxonomy.js'
+import { ASSETS, classify, parseDdmluSubjectTaxonomy, subjectConformance, normalizeAsset } from './ddmlu-taxonomy.js'
 // Reuse the rig extractor's env loader + tolerant inner-quote JSON repair so a stray
 // inch-mark " inside an AI reason string can't break the derived-hours parse.
 import { loadEnvLocal, repairInnerQuotes } from './extract-ddr.js'
@@ -299,11 +299,14 @@ export function parseDdmluFilename(filename) {
 // while "MDPR"/"EDPR" (drilling, no underscore before DPR) stay out too.
 const DDMLU_SUBJECT_ANCHOR = /(?:^|[_\s&:-])(?:IADC\s*DPR|DD\s*REPORT|SDMM\s*\/?\s*MWD|DD\s*\/\s*MLU)(?:[_\s&:.-]|$)|_DPR|DPR_/i
 
-// Gmail PREFILTER: every recent xls/xlsx-attachment email; DD/MLU filtering happens in CODE
-// via DDMLU_SUBJECT_ANCHOR. The subject can't be a server-side filter — Gmail's subject
-// phrase-match does NOT fire on the underscore-delimited "..._DPR_DD Report_..." format, so a
-// subject:"DD Report" filter silently drops today's reports (proven: it returned 1 of 8).
-const ddmluGmailQuery = (days) => `newer_than:${days}d has:attachment (filename:xlsx OR filename:xls)`
+// Gmail PREFILTER: every xls/xlsx-attachment email from the FIXED start date on; DD/MLU
+// filtering happens in CODE via DDMLU_SUBJECT_ANCHOR + conformance. The subject can't be a
+// server-side filter — Gmail's subject phrase-match does NOT fire on the underscore-delimited
+// "..._DPR_DD Report_..." format, so a subject:"DD Report" filter silently drops the reports.
+// FIXED start (no rolling window): Gmail `after:` is EXCLUSIVE, so after:2026/12/18 == on/after
+// 2026-12-19 — the day the crews went fully standardized. Nothing before Dec 19 is scanned.
+const DDMLU_SINCE = '2026/12/18'
+const ddmluGmailQuery = () => `after:${DDMLU_SINCE} has:attachment (filename:xlsx OR filename:xls)`
 
 // Classify a Gmail message as a DD/MLU report by a LOOSE anchor: a DD/MLU subject anchor
 // + an .xls/.xlsx attachment. Identity (contract/set/date/asset/well/rig) is read from the
@@ -316,11 +319,20 @@ export function classifyDdmlu(data) {
   const xlsx = atts.filter((a) => /\.xlsx?$/i.test(a.filename))
   const base = { id: data.id, subject }
 
-  if (!DDMLU_SUBJECT_ANCHOR.test(stripReplyPrefix(subject))) {
+  const cleanSubject = stripReplyPrefix(subject)
+  if (!DDMLU_SUBJECT_ANCHOR.test(cleanSubject)) {
     return { ...base, status: 'excluded', reason: 'subject has no DD/MLU anchor (IADC DPR / DD Report / SDMM-MWD)' }
   }
   if (!xlsx.length) return { ...base, status: 'excluded', reason: 'DD/MLU subject but no .xls/.xlsx attachment' }
-  return { ...base, status: 'matched', xlsx }
+  // CONFORMANCE: a DD/MLU subject must yield a valid asset + contract-type + set, else it's not
+  // ours to ingest (e.g. KRK_CAUVERY_... — KRK isn't an asset, CAUVERY isn't a contract). Treat
+  // non-conforming like HSE/DMR/DDR: EXCLUDE silently — never a failure, never an alert, never a
+  // download. (Conforming is a subject property, so it's decided here, before any attachment fetch.)
+  const conf = subjectConformance(cleanSubject)
+  if (!conf.conforming) {
+    return { ...base, status: 'excluded', reason: `non-conforming subject — missing ${conf.missing.join(' / ')} (not a standard DD/MLU DPR)` }
+  }
+  return { ...base, status: 'matched', xlsx, conformance: conf.taxonomy }
 }
 
 // ---------------------------------------------------------------------------
@@ -371,7 +383,11 @@ async function upsertDdmluReport(supabase, { report, sourceFile }) {
 // (contract_name is now keyed on asset_rig, so a new rig self-registers its contract on first
 // ingest). Returns { asset, seeded }. Only a genuinely unknown asset code is rejected.
 async function ensureContract(supabase, asset, contractName) {
-  if (!ASSETS.includes(asset)) return { ok: false, reason: `asset "${asset}" not a recognized asset code` }
+  // Normalize defensively (e.g. a cell variant "KKL"/"MSHN") so a conforming email's valid
+  // combo always auto-seeds rather than tripping "not a recognized asset".
+  const a = normalizeAsset(asset) || asset
+  if (!ASSETS.includes(a)) return { ok: false, reason: `asset "${asset}" not a recognized asset code` }
+  asset = a
   const { data: existing, error } = await supabase
     .from('dd_contracts')
     .select('contract_name, asset')
@@ -393,10 +409,12 @@ async function ensureContract(supabase, asset, contractName) {
 
 // Apply the AUTHORITATIVE standardized-subject classification to every sheet-report of a
 // workbook (the subject carries asset/contract/set for the whole file; each sheet keeps its
-// own well/rig/date/report_no). Older/non-standard subjects don't parse → reports keep their
-// cell-derived classification. Returns the parsed subject taxonomy, or null.
+// own date/report_no). well/rig stay cell-driven, but the subject's well/rig fill in when the
+// cells leave them blank — so a conforming email can always key its contract (asset_rig) and
+// SAVE. Older/non-standard subjects don't parse → reports keep their cell-derived classification.
+// Returns the parsed subject taxonomy, or null.
 function applySubjectClassification(reports, subject) {
-  const sub = parseDdmluSubjectTaxonomy(subject)
+  const sub = parseDdmluSubjectTaxonomy(stripReplyPrefix(subject))
   if (!sub || !sub.asset) return null
   for (const report of reports) {
     const h = report.header
@@ -406,6 +424,8 @@ function applySubjectClassification(reports, subject) {
     h.set_variant = sub.set_variant
     h.set_label = sub.set_label
     h.classification_source = sub.set_defaulted ? 'subject+default-set' : 'subject'
+    if (!h.well && sub.well) h.well = sub.well // subject well/rig only as a fallback
+    if (!h.rig && sub.rig) h.rig = sub.rig
     h.contractName = h.asset && h.rig ? `${h.asset}_${h.rig}` : h.contractName
   }
   return sub
@@ -579,12 +599,10 @@ async function selectDprXlsx(gmail, messageId, xlsxList) {
 // READ-ONLY diagnostic: run the finder + attachment selection against the live inbox and
 // print, per email, which xlsx were skipped (plan/oversized), which were fetched+parsed, and
 // any real download/parse errors — WITHOUT touching Supabase or saving. For diagnosing the
-// deployed scheduler: `node scripts/ingest-ddmlu.js --debug-select [--days N]`.
+// deployed scheduler: `node scripts/ingest-ddmlu.js --debug-select` (fixed window from DDMLU_SINCE).
 // ---------------------------------------------------------------------------
-async function runDebugSelect(args) {
-  const daysIdx = args.indexOf('--days')
-  const days = daysIdx !== -1 ? parseInt(args[daysIdx + 1], 10) || 7 : 7
-  const query = ddmluGmailQuery(days)
+async function runDebugSelect() {
+  const query = ddmluGmailQuery()
   console.log('DD/MLU — DEBUG attachment selection (READ-ONLY: Gmail read + local parse; no DB, no save)')
   console.log(`Query   : ${query}\n`)
 
@@ -596,18 +614,21 @@ async function runDebugSelect(args) {
     let msg
     try { msg = await getMessageFull(gmail, id) } catch (e) { console.log(`  getMessageFull ${id} FAILED: ${e.message}`); continue }
     const c = classifyDdmlu(msg.data)
-    if (c.status !== 'matched') { console.log(`(${c.status}) ${truncate(c.subject, 70)} — ${c.reason}`); continue }
+    // Non-conforming / no-anchor / no-attachment -> SKIPPED silently (no alert, no download).
+    if (c.status !== 'matched') { console.log(`(SKIPPED/${c.status}) ${truncate(c.subject, 64)} — ${c.reason}`); continue }
     n++
-    console.log(`[${n}] ${truncate(c.subject, 78)}`)
+    const t = c.conformance
+    console.log(`[${n}] CONFORMING → WOULD SAVE  ${truncate(c.subject, 72)}`)
+    console.log(`    classify: asset=${t.asset}  contract_type=${t.contract_type}  set=${t.set_label}  well=${t.well ?? '—'}  rig=${t.rig ?? '—'}`)
     console.log(`    attachments: ${c.xlsx.map((a) => `"${a.filename}" (${fmtKB(a.size)})`).join(', ')}`)
     const sel = await selectDprXlsx(gmail, c.id, c.xlsx)
-    for (const t of sel.tried) console.log(`    fetched+parsed "${t.filename}" (${fmtKB(t.size)}) -> ${t.reports} dated report(s)`)
+    for (const tr of sel.tried) console.log(`    fetched+parsed "${tr.filename}" (${fmtKB(tr.size)}) -> ${tr.reports} dated report(s)`)
     for (const s of sel.skipped) console.log(`    NOT fetched    "${s.filename}" (${fmtKB(s.size)}) — ${s.why}`)
-    for (const e of sel.errors) console.log(`    ❌ ERROR on    "${e.filename}" (${fmtKB(e.size)}) — ${e.error}`)
-    console.log(sel.best ? `    => PICKED "${sel.best.att.filename}" (${sel.best.reports.length} reports)\n` : `    => NO DPR SELECTED\n`)
+    for (const e of sel.errors) console.log(`    ❌ ERROR on    "${e.filename}" (${fmtKB(e.size)}) — ${e.error}  [GENUINE ERROR → would alert]`)
+    console.log(sel.best ? `    => PICKED "${sel.best.att.filename}" (${sel.best.reports.length} reports) → auto-seed contract + upsert\n` : `    => NO DPR SELECTED [GENUINE ERROR → would alert]\n`)
     if (sel.best?.tmpDir) { try { rmSync(sel.best.tmpDir, { recursive: true, force: true }) } catch { /* ignore */ } }
   }
-  console.log(`Done — ${n} matched email(s) exercised (read-only).`)
+  console.log(`Done — ${n} conforming email(s) would save; the rest skipped silently (read-only).`)
   return { emailsFound: n, reportsSaved: 0, failedItems: [], details: { debugSelect: true } }
 }
 
@@ -661,9 +682,7 @@ async function runLocalFile(args) {
 // ---------------------------------------------------------------------------
 async function runGmail(args) {
   const doSave = args.includes('--save')
-  const daysIdx = args.indexOf('--days')
-  const days = daysIdx !== -1 ? parseInt(args[daysIdx + 1], 10) || 7 : 7
-  const query = ddmluGmailQuery(days)
+  const query = ddmluGmailQuery()
 
   console.log('DD/MLU auto-ingest')
   console.log(`Mode    : ${doSave ? 'SAVE (extract + upsert dd_reports)' : 'DRY RUN (report only)'}`)
@@ -749,9 +768,16 @@ async function runGmail(args) {
       reportsSaved += saved
 
       // Mark the email processed once at least one sheet persisted (upsert is idempotent on
-      // re-send). If nothing saved (e.g. contract not yet seeded), leave it unmarked to retry.
+      // re-send). A conforming email that saves 0 is a GENUINE processing problem (unparseable
+      // cells, upsert error) — alert with the ACTUAL flag reasons, not a guessed "not seeded"
+      // (contracts auto-seed for valid combos now). Left unmarked so a transient issue retries.
       if (saved > 0) await markProcessed(supabase, c.id, reports.find((r) => r.header.report_date)?.header.report_date || null)
-      else itemFailures.push({ rig: label, date: null, message_id: c.id, reason: `0 of ${reports.length} sheet(s) saved — see flags (contract likely not seeded)` })
+      else {
+        const why = flaggedSheets.length
+          ? `0 of ${reports.length} sheet(s) saved — ${flaggedSheets.map((f) => f.reason).join('; ')}`
+          : `0 of ${reports.length} sheet(s) saved (no parseable report sheets)`
+        itemFailures.push({ rig: label, date: null, message_id: c.id, reason: truncate(why, 220) })
+      }
     } catch (e) {
       needsReview.push({ label, reason: truncate(e.message, 100) })
       itemFailures.push({ rig: label, date: null, message_id: c.id, reason: truncate(e.message, 120) })
@@ -901,7 +927,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const doSave = args.includes('--save')
   if (args.includes('--debug-select')) {
     // READ-ONLY attachment-selection diagnostic — no DB, no save, no run_log.
-    runDebugSelect(args).catch((err) => { console.error('\nERROR:', err.message); process.exitCode = 1 })
+    runDebugSelect().catch((err) => { console.error('\nERROR:', err.message); process.exitCode = 1 })
   } else if (args.includes('--backfill-derived')) {
     // Manual maintenance op — no run_log heartbeat.
     runBackfillDerived(args).catch((err) => { console.error('\nERROR:', err.message); process.exitCode = 1 })
