@@ -329,51 +329,54 @@ function SurveyPanel({ title, sub, surveys, inc }) {
   )
 }
 
-// Small SVG line chart: inclination (°, Y) vs measured depth (m, X) across the survey
-// stations, with a dashed planned-max reference line. Theme-aware (strokes use tokens).
+// Small SVG WELL-PROFILE chart: measured depth (m, Y increasing DOWNWARD — shallowest at top,
+// deepest at bottom) vs inclination (°, X — 0 at left, rising right). Each survey station is
+// plotted at (inclination, depth); the planned-max reference is a dashed VERTICAL line at that
+// inclination value. Theme-aware (strokes use tokens).
 function InclinationChart({ surveys, plannedMax }) {
   const pts = (surveys || []).filter((s) => s.md != null && s.inc != null)
   if (pts.length === 0) return <div className="ddmlu-chart-empty">No survey data to plot.</div>
 
-  const W = 320, H = 190, padL = 38, padR = 12, padT = 14, padB = 28
+  const W = 320, H = 190, padL = 44, padR = 12, padT = 16, padB = 28
   const mds = pts.map((p) => p.md)
   const incs = pts.map((p) => p.inc)
   const maxInc = Math.max(plannedMax ?? 0, ...incs)
+  const incMax = Math.ceil((maxInc + 1) / 2) * 2 // headroom on inclination (X), even number
   const minMd = Math.min(...mds), maxMd = Math.max(...mds)
-  const yMax = Math.ceil((maxInc + 1) / 2) * 2 // headroom, even number
   const spanMd = maxMd - minMd || 1
-  const x = (md) => padL + ((md - minMd) / spanMd) * (W - padL - padR)
-  const y = (v) => padT + (1 - v / yMax) * (H - padT - padB)
+  const x = (inc) => padL + (inc / incMax) * (W - padL - padR) // 0° at left, rising right
+  const y = (md) => padT + ((md - minMd) / spanMd) * (H - padT - padB) // shallowest top → deepest bottom
 
-  const line = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(p.md).toFixed(1)},${y(p.inc).toFixed(1)}`).join(' ')
-  const planY = plannedMax != null ? y(plannedMax) : null
-  const yTicks = [0, yMax / 2, yMax]
-  const xTicks = [minMd, Math.round((minMd + maxMd) / 2), maxMd]
+  const line = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(p.inc).toFixed(1)},${y(p.md).toFixed(1)}`).join(' ')
+  const planX = plannedMax != null ? x(plannedMax) : null
+  const planAnchor = planX != null && planX > padL + (W - padL - padR) * 0.6 ? 'end' : 'start'
+  const xTicks = [0, incMax / 2, incMax]
+  const yTicks = [minMd, Math.round((minMd + maxMd) / 2), maxMd]
 
   return (
     <div className="ddmlu-chart">
-      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Inclination versus measured depth">
+      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Measured depth versus inclination">
         {yTicks.map((t) => (
           <g key={`y${t}`}>
             <line x1={padL} y1={y(t)} x2={W - padR} y2={y(t)} stroke="var(--border)" strokeWidth="1" />
-            <text x={padL - 6} y={y(t) + 3} textAnchor="end" className="ddmlu-axis-lbl">{t}</text>
+            <text x={padL - 6} y={y(t) + 3} textAnchor="end" className="ddmlu-axis-lbl">{Math.round(t)}</text>
           </g>
         ))}
         {xTicks.map((t) => (
           <text key={`x${t}`} x={x(t)} y={H - padB + 16} textAnchor="middle" className="ddmlu-axis-lbl">{t}</text>
         ))}
-        {planY != null && (
+        {planX != null && (
           <>
-            <line x1={padL} y1={planY} x2={W - padR} y2={planY} stroke="var(--amber)" strokeWidth="1.5" strokeDasharray="4 3" />
-            <text x={W - padR} y={planY - 4} textAnchor="end" className="ddmlu-axis-lbl plan">Plan Max {fmt1(plannedMax)}°</text>
+            <line x1={planX} y1={padT} x2={planX} y2={H - padB} stroke="var(--amber)" strokeWidth="1.5" strokeDasharray="4 3" />
+            <text x={planAnchor === 'end' ? planX - 4 : planX + 4} y={padT + 9} textAnchor={planAnchor} className="ddmlu-axis-lbl plan">Plan Max {fmt1(plannedMax)}°</text>
           </>
         )}
         <path d={line} fill="none" stroke="var(--green)" strokeWidth="2" strokeLinejoin="round" />
         {pts.map((p, i) => (
-          <circle key={i} cx={x(p.md)} cy={y(p.inc)} r="3.5" fill="var(--green)" />
+          <circle key={i} cx={x(p.inc)} cy={y(p.md)} r="3.5" fill="var(--green)" />
         ))}
-        <text x={2} y={10} className="ddmlu-axis-lbl">Inc °</text>
-        <text x={W - padR} y={H - 2} textAnchor="end" className="ddmlu-axis-lbl">MD (m)</text>
+        <text x={2} y={10} className="ddmlu-axis-lbl">MD (m)</text>
+        <text x={W - padR} y={H - 2} textAnchor="end" className="ddmlu-axis-lbl">Inc (deg)</text>
       </svg>
     </div>
   )
